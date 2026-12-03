@@ -16,6 +16,9 @@ use crate::sync::{SyncRequest, SyncResponse};
 const TOPIC: &str = "blocks";
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const SYNC_CHUNK_SIZE: u32 = 50;           // blocks per request
+const MAX_SYNC_AHEAD: u32 = 10_000;        // max blocks scheduled past our tip at once
+// shortcut: caps by count, not bytes; the codec still drops responses over 10 MB. Reorgs deeper than this fail.
+const MAX_BLOCKS_PER_RESPONSE: u32 = 500;
 pub const MAX_IN_FLIGHT_PER_PEER: usize = 2;   // concurrent requests per peer
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -122,18 +125,23 @@ impl SyncManager {
 
     /// Generate work chunks up to the max known peer height
     fn ensure_work_generated(&mut self, my_height: u32) {
-        let target = self.peer_heights.values().max().copied().unwrap_or(0);
+        // Peer heights are unverified claims: never plan more than MAX_SYNC_AHEAD past our tip
+        let target = self.peer_heights.values().max().copied().unwrap_or(0)
+            .min(my_height.saturating_add(MAX_SYNC_AHEAD));
         // Start from whichever is higher: our chain tip or what we've already scheduled
-        let start_from = std::cmp::max(my_height, self.scheduled_up_to) + 1;
+        let start_from = std::cmp::max(my_height, self.scheduled_up_to).saturating_add(1);
 
         if target < start_from {
             return;
         }
 
         let mut s = start_from;
-        while s <= target {
-            let e = std::cmp::min(s + SYNC_CHUNK_SIZE - 1, target);
+        loop {
+            let e = s.saturating_add(SYNC_CHUNK_SIZE - 1).min(target);
             self.work_queue.push_back((s, e));
+            if e == target {
+                break;
+            }
             s = e + 1;
         }
         self.scheduled_up_to = target;
@@ -440,7 +448,12 @@ pub fn handle_swarm_event(
                                 request.start_height
                             };
 
-                            let blocks: Vec<Block> = (start_height..=request.end_height)
+                            // The range comes from the peer: clamp it to our tip and a max batch
+                            let tip = blockchain.chain.last().unwrap().index;
+                            let end_height = request.end_height
+                                .min(tip)
+                                .min(start_height.saturating_add(MAX_BLOCKS_PER_RESPONSE - 1));
+                            let blocks: Vec<Block> = (start_height..=end_height)
                                 .filter_map(|i| blockchain.chain.get(i as usize).cloned())
                                 .collect();
 
@@ -561,8 +574,9 @@ pub fn handle_swarm_event(
                                     if block.index > my_height {
                                         println!("📦 Buffered future block {}. Triggering priority sync for {}-{}...", 
                                             block.index, my_height, block.index - 1);
-                                        // Force re-request of the missing gap
-                                        sync_manager.work_queue.push_front((my_height, block.index - 1));
+                                        // Force re-request of the start of the missing gap
+                                        let gap_end = (block.index - 1).min(my_height.saturating_add(SYNC_CHUNK_SIZE - 1));
+                                        sync_manager.work_queue.push_front((my_height, gap_end));
                                     }
                                     false
                                 },

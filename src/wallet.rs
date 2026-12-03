@@ -32,28 +32,33 @@ impl Wallet {
         }
     }
 
-    pub fn new_from_file(path: &str) -> Self {
+    /// Load the wallet, or create one only if the file does not exist.
+    /// Any other error is returned, so an existing key is never replaced.
+    pub fn new_from_file(path: &str) -> std::io::Result<Self> {
         match Self::load_from_file(path) {
             Ok(w) => {
                 println!("🔑 Wallet loaded from {}", path);
-                w
+                Ok(w)
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 println!("⚠️  No wallet found at {}. Creating new...", path);
                 let w = Self::new();
-                if let Err(e) = w.save_to_file(path) {
-                    println!("❌ Failed to save wallet: {}", e);
-                } else {
-                    println!("💾 Wallet saved to {}", path);
-                }
-                w
+                w.save_to_file(path)?;
+                println!("💾 Wallet saved to {}", path);
+                Ok(w)
             }
+            Err(e) => Err(std::io::Error::new(e.kind(), format!("cannot read wallet {}: {}", path, e))),
         }
     }
 
-    /// Save wallet private keys to a file (hex encoded concatenation)
+    /// Save wallet keys to a new file (raw secret key bytes, then public key bytes).
+    /// Fails if the file already exists; readable by the owner only.
     pub fn save_to_file(&self, path: &str) -> std::io::Result<()> {
-        let mut f = fs::File::create(path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(path)?;
         f.write_all(&self.secret_key)?;
         f.write_all(&self.public_key)?;
         Ok(())
@@ -111,5 +116,34 @@ impl Wallet {
         };
         
         vk.verify(&sig_bytes, &DOMAIN_NONE, &HASH_ID_RAW, message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unreadable_wallet_is_not_overwritten() {
+        let path = "test_wallet_short.bin";
+        let _ = fs::remove_file(path);
+        fs::write(path, b"truncated").unwrap();
+
+        assert!(Wallet::new_from_file(path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"truncated", "Existing file must be left alone");
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_missing_wallet_is_created_and_reloads() {
+        let path = "test_wallet_new.bin";
+        let _ = fs::remove_file(path);
+
+        let created = Wallet::new_from_file(path).unwrap();
+        let loaded = Wallet::new_from_file(path).unwrap();
+        assert_eq!(created.get_public_key(), loaded.get_public_key());
+
+        let _ = fs::remove_file(path);
     }
 }

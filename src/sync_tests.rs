@@ -201,4 +201,16 @@ mod sync_tests {
         assert_eq!(start, 101, "Should start requesting from 101 (my_height + 1)");
         assert_eq!(end, 105, "Should end at peer height");
     }
+
+    #[test]
+    fn test_huge_claimed_height_is_capped() {
+        // A peer claiming u32::MAX used to loop forever (or panic) while filling memory
+        let mut sm = SyncManager::new();
+        let peer = fake_peers(1)[0];
+
+        sm.record_peer_height(peer, u32::MAX, 0);
+
+        assert_eq!(sm.work_queue_len(), 200, "Only 10_000 blocks (200 chunks of 50) should be planned");
+        assert_eq!(sm.work_queue.back().copied(), Some((9_951, 10_000)));
+    }
 }

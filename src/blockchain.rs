@@ -8,6 +8,9 @@ use crate::transaction::{Transaction, TxOutput, block_reward};
 
 const TARGET_BLOCK_TIME: u64 = 10;
 const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 10;
+// shortcut: blocks dropped past these limits are only fetched again by a later sync; fine for a small LAN
+const MAX_PENDING_BLOCKS: usize = 2_000;
+const MAX_BUFFER_AHEAD: u32 = 10_000;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum AddBlockResult {
@@ -39,7 +42,11 @@ pub struct Blockchain {
 
 impl Blockchain {
     pub fn new(file_path: &str) -> Self {
-        if let Ok(loaded) = Self::load_chain(file_path) {
+        if std::path::Path::new(file_path).exists() {
+            // Never fall back to a fresh genesis here: that would overwrite the existing chain
+            let loaded = Self::load_chain(file_path).unwrap_or_else(|e| {
+                panic!("Cannot load chain from {}: {}. Fix or move the file; refusing to overwrite it.", file_path, e)
+            });
             println!("📂 Blockchain loaded from {} (Height: {})", file_path, loaded.chain.len() - 1);
             return loaded;
         }
@@ -60,9 +67,15 @@ impl Blockchain {
         blockchain
     }
 
+    /// Write to a temp file, then rename over the old one, so a crash never leaves a half-written chain.
     pub fn save_chain(&self) {
-        let file = std::fs::File::create(&self.file_path).expect("Could not create chain file");
-        serde_json::to_writer(file, &self).expect("Could not save chain");
+        use std::io::Write;
+        let tmp = format!("{}.tmp", self.file_path);
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("Could not create chain file"));
+        serde_json::to_writer(&mut w, &self).expect("Could not save chain");
+        w.flush().expect("Could not save chain");
+        w.get_ref().sync_all().expect("Could not save chain");
+        std::fs::rename(&tmp, &self.file_path).expect("Could not save chain");
     }
 
     pub fn load_chain(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
@@ -500,6 +513,11 @@ impl Blockchain {
 
         // Future block (gap) -> buffer it
         if block.index > tip.index + 1 {
+            // Buffered blocks are not checked yet, so bound how many and how far ahead
+            if block.index - tip.index > MAX_BUFFER_AHEAD || self.pending_blocks.len() >= MAX_PENDING_BLOCKS {
+                println!("Ignoring future block {}: buffer full or too far ahead (tip is {})", block.index, tip.index);
+                return AddBlockResult::Exists;
+            }
             if !self.pending_blocks.contains_key(&block.index) {
                 println!("📦 Buffering future block {} (tip is {})", block.index, tip.index);
                 self.pending_blocks.insert(block.index, block);
@@ -511,8 +529,8 @@ impl Blockchain {
         // Fork or Orphan: block.index == tip.index + 1 BUT wrong parent
         if block.index == tip.index + 1 && block.previous_hash != tip.hash {
             println!("⚠️  Orphan Block {} detected (prev: {}). Requesting parent...", 
-                block.index, 
-                &block.previous_hash[..8]
+                block.index,
+                block.previous_hash.get(..8).unwrap_or(&block.previous_hash)
             );
             // Buffet it so when parent arrives, we can process it
             self.pending_blocks.insert(block.index, block);
@@ -973,6 +991,18 @@ mod tests {
 
         assert!(!bc.add_to_mempool(coinbase));
 
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_corrupt_chain_file_is_not_overwritten() {
+        let filename = "test_chain_corrupt.json";
+        std::fs::write(filename, b"{\"chain\": [").unwrap();
+
+        let result = std::panic::catch_unwind(|| Blockchain::new(filename));
+
+        assert!(result.is_err(), "Loading a corrupt chain must stop, not start over");
+        assert_eq!(std::fs::read(filename).unwrap(), b"{\"chain\": [");
         let _ = std::fs::remove_file(filename);
     }
 }

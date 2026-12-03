@@ -59,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut blockchain = Blockchain::new(chain_path.to_str().unwrap());
 
     // Load or create wallet
-    let wallet = Wallet::new_from_file(wallet_path.to_str().unwrap());
+    let wallet = Wallet::new_from_file(wallet_path.to_str().unwrap())?;
     
     let public_key = wallet.get_public_key();
     println!("Public Key: {}", public_key);
