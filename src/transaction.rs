@@ -10,8 +10,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct TxInput {
     pub txid: String,        // Hash of the transaction that created the UTXO
     pub output_index: u32,   // Which output of that transaction (0, 1, 2...)
-    pub signature: String,   // Proof that the spender owns this UTXO
-    pub pub_key: String,     // Spender's public key; its address must own the UTXO
+    pub witness: u32,        // Index into Transaction::witnesses of the key that owns this UTXO
+}
+
+/// One owner's proof: their public key and one signature over the transaction id.
+/// All inputs of the same owner share it, so a key and signature appear once per owner, not per input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Witness {
+    pub pub_key: String,     // Owner's public key; its address must own every input that points here
+    pub signature: String,   // Signature over the transaction id
 }
 
 /// A new coin created by a transaction.
@@ -28,6 +35,7 @@ pub struct Transaction {
     pub inputs: Vec<TxInput>,      // Coins being spent (destroyed)
     pub outputs: Vec<TxOutput>,    // Coins being created
     pub timestamp: u128,
+    pub witnesses: Vec<Witness>,   // One per owner of the inputs; empty for coinbase
 }
 
 // ─── Block Reward with Halving ────────────────────────────────────────────────
@@ -91,6 +99,7 @@ impl Transaction {
             inputs: vec![],  // no inputs — coinbase
             outputs,
             timestamp,
+            witnesses: vec![],
         };
         tx.id = tx.calculate_hash();
         tx
@@ -147,8 +156,7 @@ impl Transaction {
             .map(|(txid, idx, _)| TxInput {
                 txid: txid.clone(),
                 output_index: *idx,
-                signature: String::new(),
-                pub_key: sender_key.clone(),
+                witness: 0,
             })
             .collect();
 
@@ -157,12 +165,11 @@ impl Transaction {
             inputs,
             outputs,
             timestamp,
+            witnesses: vec![],
         };
         tx.id = tx.calculate_hash();
-
-        for i in 0..tx.inputs.len() {
-            tx.inputs[i].signature = wallet.sign(tx.id.as_bytes());
-        }
+        // One signature covers every input: they all belong to this wallet
+        tx.witnesses.push(Witness { pub_key: sender_key, signature: wallet.sign(tx.id.as_bytes()) });
 
         tx
     }
@@ -171,10 +178,11 @@ impl Transaction {
     pub fn calculate_hash(&self) -> String {
         let mut hasher = Sha256::new();
 
-        // Hash inputs (txid + index)
+        // Hash inputs (txid + index + which witness owns it)
         for inp in &self.inputs {
             hasher.update(inp.txid.as_bytes());
             hasher.update(inp.output_index.to_le_bytes());
+            hasher.update(inp.witness.to_le_bytes());
         }
 
         // Hash outputs (amount + recipient)
@@ -193,22 +201,33 @@ impl Transaction {
         self.inputs.is_empty()
     }
 
-    /// Verify the id matches the content, then all input signatures.
+    /// Verify the id matches the content and the witnesses are well-formed and valid:
+    /// every input points to an existing witness, every witness is used, no key appears twice,
+    /// and each witness's signature over the id verifies. Coinbase has no witnesses.
+    /// Whether a witness's key owns the inputs is checked against the UTXO set by the caller.
     pub fn verify_signatures(&self) -> bool {
         // Signatures cover the id, so the id must be bound to the content
         if self.id != self.calculate_hash() {
             return false;
         }
         if self.is_coinbase() {
-            return true;
+            return self.witnesses.is_empty();
         }
 
+        let mut used = vec![false; self.witnesses.len()];
         for input in &self.inputs {
-            if !Wallet::verify(self.id.as_bytes(), &input.signature, &input.pub_key) {
-                return false;
+            match used.get_mut(input.witness as usize) {
+                Some(u) => *u = true,
+                None => return false,
             }
         }
-        true
+        // Unused or repeated witnesses would only pad the transaction
+        let distinct: std::collections::HashSet<&str> = self.witnesses.iter().map(|w| w.pub_key.as_str()).collect();
+        if used.contains(&false) || distinct.len() != self.witnesses.len() {
+            return false;
+        }
+
+        self.witnesses.iter().all(|w| Wallet::verify(self.id.as_bytes(), &w.signature, &w.pub_key))
     }
 }
 
@@ -304,7 +323,7 @@ mod tests {
         let mut tx = Transaction::new(utxo_inputs, &bob.get_address(), 50 * COIN, &eve);
 
         // Eve signs with her key, but claims Alice's pubkey
-        tx.inputs[0].pub_key = alice.get_public_key();
+        tx.witnesses[0].pub_key = alice.get_public_key();
 
         // Should fail: eve's signature doesn't match alice's pubkey
         assert!(!tx.verify_signatures());

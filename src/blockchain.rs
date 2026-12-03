@@ -249,6 +249,10 @@ impl Blockchain {
 
         // Coinbase validation
         if tx.is_coinbase() {
+            if !tx.witnesses.is_empty() {
+                println!("Coinbase rejected: has witnesses");
+                return false;
+            }
             let max_reward = block_reward(block_height);
             if output_total > max_reward {
                 println!("Coinbase rejected: output {} exceeds reward {}", output_total, max_reward);
@@ -276,7 +280,8 @@ impl Blockchain {
             match utxo(&key) {
                 Some(utxo) => {
                     // The input's public key must hash to the address that owns the UTXO
-                    if Wallet::address_of(&input.pub_key).as_deref() != Some(utxo.recipient.as_str()) {
+                    let owner_key = &tx.witnesses[input.witness as usize].pub_key; // index checked by verify_signatures
+                    if Wallet::address_of(owner_key).as_deref() != Some(utxo.recipient.as_str()) {
                         println!("Transaction rejected: input pubkey doesn't match UTXO owner");
                         return false;
                     }
@@ -706,7 +711,7 @@ impl std::fmt::Display for Blockchain {
 mod tests {
     use super::*;
     use crate::wallet::Wallet;
-    use crate::transaction::COIN;
+    use crate::transaction::{COIN, TxInput};
 
     /// Helper: build a valid chain of `n` blocks on top of genesis.
     fn build_valid_chain(n: u32, filename: &str) -> Vec<Block> {
@@ -1174,5 +1179,110 @@ mod tests {
         let _ = std::fs::remove_file(file_a);
         let _ = std::fs::remove_file(file_b);
         let _ = std::fs::remove_file("test_chain_badreorg_common.json");
+    }
+
+    // ── Witness Tests ────────────────────────────────────────────────────
+
+    /// Recompute the id and have each wallet re-sign its witness (same order as `signers`).
+    fn resign(tx: &mut Transaction, signers: &[&Wallet]) {
+        tx.id = tx.calculate_hash();
+        for (w, signer) in tx.witnesses.iter_mut().zip(signers) {
+            w.signature = signer.sign(tx.id.as_bytes());
+        }
+    }
+
+    #[test]
+    fn test_one_witness_covers_many_inputs() {
+        let filename = "test_chain_one_witness.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let alice = Wallet::new();
+        let bob = Wallet::new();
+        for h in 1..=3 {
+            bc.add_block(vec![Transaction::new_coinbase(&alice.get_address(), h)]);
+        }
+
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_address(), 150 * COIN);
+        let tx = Transaction::new(inputs, &bob.get_address(), 120 * COIN, &alice);
+
+        assert_eq!((tx.inputs.len(), tx.witnesses.len()), (3, 1), "3 coins, 1 key + signature");
+        assert!(bc.add_to_mempool(tx));
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_two_owners_in_one_transaction() {
+        use crate::transaction::{TxInput, Witness};
+        let filename = "test_chain_two_owners.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let (alice, bob, carol) = (Wallet::new(), Wallet::new(), Wallet::new());
+        bc.add_block(vec![Transaction::new_coinbase(&alice.get_address(), 1)]);
+        bc.add_block(vec![Transaction::new_coinbase(&bob.get_address(), 2)]);
+        let (a_in, _) = bc.find_spendable_outputs(&alice.get_address(), 50 * COIN);
+        let (b_in, _) = bc.find_spendable_outputs(&bob.get_address(), 50 * COIN);
+
+        // Alice and Bob pay Carol together: one witness each
+        let mut tx = Transaction {
+            id: String::new(),
+            inputs: vec![
+                TxInput { txid: a_in[0].0.clone(), output_index: a_in[0].1, witness: 0 },
+                TxInput { txid: b_in[0].0.clone(), output_index: b_in[0].1, witness: 1 },
+            ],
+            outputs: vec![TxOutput { amount: 100 * COIN, recipient: carol.get_address() }],
+            timestamp: 1,
+            witnesses: vec![
+                Witness { pub_key: alice.get_public_key(), signature: String::new() },
+                Witness { pub_key: bob.get_public_key(), signature: String::new() },
+            ],
+        };
+        resign(&mut tx, &[&alice, &bob]);
+        assert!(bc.validate_transaction(&tx, 3));
+
+        // Bob's witness claiming Alice's coin must fail, even with valid signatures
+        let mut stolen = tx.clone();
+        stolen.witnesses.remove(0);
+        stolen.inputs[0].witness = 0;
+        stolen.inputs[1].witness = 0;
+        resign(&mut stolen, &[&bob]);
+        assert!(stolen.verify_signatures(), "well-formed and validly signed by Bob");
+        assert!(!bc.validate_transaction(&stolen, 3), "but Bob does not own Alice's coin");
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_malformed_witnesses_rejected() {
+        use crate::transaction::Witness;
+        let (alice, bob) = (Wallet::new(), Wallet::new());
+        let base = Transaction::new(vec![("aaa".into(), 0, 50 * COIN)], &bob.get_address(), 50 * COIN, &alice);
+        assert!(base.verify_signatures());
+
+        // Input points past the witness list
+        let mut tx = base.clone();
+        tx.inputs[0].witness = 1;
+        resign(&mut tx, &[&alice]);
+        assert!(!tx.verify_signatures(), "missing witness");
+
+        // Extra witness no input uses
+        let mut tx = base.clone();
+        tx.witnesses.push(Witness { pub_key: bob.get_public_key(), signature: String::new() });
+        resign(&mut tx, &[&alice, &bob]);
+        assert!(!tx.verify_signatures(), "unused witness");
+
+        // Same key twice
+        let mut tx = base.clone();
+        tx.inputs.push(TxInput { txid: "bbb".into(), output_index: 0, witness: 1 });
+        tx.witnesses.push(tx.witnesses[0].clone());
+        resign(&mut tx, &[&alice, &alice]);
+        assert!(!tx.verify_signatures(), "duplicate key");
+
+        // Coinbase carrying a witness
+        let mut cb = Transaction::new_coinbase(&alice.get_address(), 1);
+        cb.witnesses.push(base.witnesses[0].clone());
+        cb.id = cb.calculate_hash();
+        assert!(!cb.verify_signatures());
+        assert!(!Blockchain::validate_tx(&cb, 1, &|_| None));
     }
 }
