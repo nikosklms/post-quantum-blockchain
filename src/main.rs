@@ -80,6 +80,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check for stale peers every 1 second
     let mut check_interval = interval(Duration::from_secs(1));
 
+    // Ask peers for their height every 30 seconds, so a missed block broadcast or a stale
+    // height reply cannot leave this node behind until the next block.
+    // shortcut: every peer answers every poll (n^2 messages); fine on a LAN, needs per-peer
+    // status exchange before a large public network.
+    let mut status_interval = interval(Duration::from_secs(30));
+
     // Subscribe to the blocks topic
     let topic = network::get_topic();
     swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
@@ -116,14 +122,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         select! {
             // Handle mined block from the background thread
             Some(mined_block) = mining_receiver.recv() => {
+                // A job cancelled just as it finished can still deliver a block for an old tip; the
+                // job that replaced it is still running, so leave its token and the batch count alone
+                if mined_block.previous_hash != blockchain.chain.last().unwrap().hash {
+                    println!("Discarding mined block {}: the chain moved on", mined_block.index);
+                    continue;
+                }
+                current_mining_cancellation_token = None;
                 println!("⛏️  Block mined successfully! Hash: {}", mined_block.hash);
-                blockchain.try_add_block(mined_block.clone());
-                let balance = blockchain.get_balance(&address);
-                println!("Block published to network. Your balance: {} coins", format_amount(balance));
-                network::publish(&mut swarm, &network::NetworkMessage::Block { block: mined_block, request_id: network::random_id() });
+                match blockchain.try_add_block(mined_block.clone()) {
+                    blockchain::AddBlockResult::Added => {
+                        let balance = blockchain.get_balance(&address);
+                        println!("Block published to network. Your balance: {} coins", format_amount(balance));
+                        network::publish(&mut swarm, &network::NetworkMessage::Block { block: mined_block, request_id: network::random_id() });
+                    }
+                    other => println!("⚠️  Our own block was not accepted ({:?}); not publishing it.", other),
+                }
 
                 // If executing a batch, start the next one immediately
-                current_mining_cancellation_token = None;
                 if mining_batch_remaining > 0 {
                     mining_batch_remaining -= 1;
                     start_mining_job(
@@ -176,9 +192,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("Transaction: {} → {}", format_amount(amount), parts[1]);
                         }
 
-                        blockchain.add_to_mempool(tx.clone());
-                        network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
-                        println!("Broadcasted to network.");
+                        if blockchain.add_to_mempool(tx.clone()) {
+                            blockchain.save_mempool();
+                            network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
+                            println!("Broadcasted to network.");
+                        } else {
+                            println!("Transaction not sent.");
+                        }
                     }
 
                     "sendmany" => {
@@ -236,9 +256,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("  {} → you (change)", format_amount(change));
                         }
 
-                        blockchain.add_to_mempool(tx.clone());
-                        network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
-                        println!("Broadcasted to network.");
+                        if blockchain.add_to_mempool(tx.clone()) {
+                            blockchain.save_mempool();
+                            network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
+                            println!("Broadcasted to network.");
+                        } else {
+                            println!("Transaction not sent.");
+                        }
                     }
 
                     "mine" => {
@@ -348,21 +372,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Handle swarm events (peer discovery, incoming blocks)
             event = swarm.select_next_some() => {
                 if network::handle_swarm_event(event, &mut swarm, &mut blockchain, &mut peer_tracker, &mut sync_manager) {
-                    // If a valid block/chain was received, CANCEL any active mining
+                    // The tip changed: the running job is mining on an old block. Restart it on the
+                    // new tip, since the block the user asked for (mine or mine_batch) is not mined yet
                     if let Some(token) = current_mining_cancellation_token.take() {
-                        println!("⚡ New block received! Cancelling current mining job...");
+                        println!("⚡ New block received! Restarting mining on the new tip...");
                         token.store(true, std::sync::atomic::Ordering::Relaxed);
-                        
-                        // Resuming batch mining on new tip
-                        if mining_batch_remaining > 0 {
-                            println!("🔄 Resuming batch mining on new tip...");
-                            start_mining_job(
-                                &blockchain, 
-                                &address, 
-                                mining_sender.clone(), 
-                                &mut current_mining_cancellation_token
-                            );
-                        }
+                        start_mining_job(
+                            &blockchain, 
+                            &address, 
+                            mining_sender.clone(), 
+                            &mut current_mining_cancellation_token
+                        );
                     }
                 }
             }
@@ -373,6 +393,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Drive the sync work-queue scheduler
                 let my_height = blockchain.chain.last().unwrap().index;
                 sync_manager.tick(&mut swarm, my_height);
+            }
+
+            _ = status_interval.tick() => {
+                network::publish(&mut swarm, &network::NetworkMessage::RequestChain { request_id: network::random_id() });
             }
         }
     }

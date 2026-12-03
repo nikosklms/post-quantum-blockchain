@@ -36,6 +36,10 @@ pub struct Transaction {
     pub outputs: Vec<TxOutput>,    // Coins being created
     pub timestamp: u128,
     pub witnesses: Vec<Witness>,   // One per owner of the inputs; empty for coinbase
+    /// Coinbase only: the height of its block. Part of the id, so two rewards are never identical
+    /// (same miner, amount and millisecond would otherwise give the same id and overwrite each other).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 // ─── Block Reward with Halving ────────────────────────────────────────────────
@@ -100,6 +104,7 @@ impl Transaction {
             outputs,
             timestamp,
             witnesses: vec![],
+            height: Some(block_height),
         };
         tx.id = tx.calculate_hash();
         tx
@@ -166,6 +171,7 @@ impl Transaction {
             outputs,
             timestamp,
             witnesses: vec![],
+            height: None,
         };
         tx.id = tx.calculate_hash();
         // One signature covers every input: they all belong to this wallet
@@ -192,6 +198,9 @@ impl Transaction {
         }
 
         hasher.update(self.timestamp.to_le_bytes());
+        if let Some(height) = self.height {
+            hasher.update(height.to_le_bytes());
+        }
 
         format!("{:x}", hasher.finalize())
     }

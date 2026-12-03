@@ -104,7 +104,12 @@ impl Blockchain {
         };
         result.expect("Could not save chain");
         self.saved_len = self.chain.len();
+        self.save_mempool();
+    }
 
+    /// Write the mempool to `<file>.mempool` (removed when empty). Called with every chain save,
+    /// and after our own payments so they survive a restart before the next block.
+    pub fn save_mempool(&self) {
         let mempool_path = format!("{}.mempool", self.file_path);
         if self.mempool.is_empty() {
             let _ = std::fs::remove_file(&mempool_path);
@@ -191,14 +196,18 @@ impl Blockchain {
             .sum()
     }
 
-    /// Find spendable UTXOs for a given public key, up to the requested amount.
+    /// Find spendable UTXOs for an address, up to the requested amount.
+    /// Skips coins already spent by a transaction waiting in the mempool.
     /// Returns (Vec of (txid, output_index, amount), total accumulated).
     pub fn find_spendable_outputs(&self, address: &str, amount: u64) -> (Vec<(String, u32, u64)>, u64) {
         let mut accumulated = 0;
         let mut unspent: Vec<(String, u32, u64)> = Vec::new();
+        let pending: HashSet<(&str, u32)> = self.mempool.iter()
+            .flat_map(|tx| tx.inputs.iter().map(|i| (i.txid.as_str(), i.output_index)))
+            .collect();
 
         for ((txid, idx), output) in &self.utxo_set {
-            if output.recipient == address {
+            if output.recipient == address && !pending.contains(&(txid.as_str(), *idx)) {
                 accumulated += output.amount;
                 unspent.push((txid.clone(), *idx, output.amount));
                 if accumulated >= amount {
@@ -253,6 +262,10 @@ impl Blockchain {
                 println!("Coinbase rejected: has witnesses");
                 return false;
             }
+            if tx.height != Some(block_height) {
+                println!("Coinbase rejected: height {:?} is not block height {}", tx.height, block_height);
+                return false;
+            }
             let max_reward = block_reward(block_height);
             if output_total > max_reward {
                 println!("Coinbase rejected: output {} exceeds reward {}", output_total, max_reward);
@@ -262,6 +275,10 @@ impl Blockchain {
         }
 
         // Regular transaction validation
+        if tx.height.is_some() {
+            println!("Transaction rejected: only a coinbase carries a height");
+            return false;
+        }
         // 1. Verify signatures
         if !tx.verify_signatures() {
             println!("Transaction rejected: invalid signature");
@@ -1232,6 +1249,7 @@ mod tests {
             ],
             outputs: vec![TxOutput { amount: 100 * COIN, recipient: carol.get_address() }],
             timestamp: 1,
+            height: None,
             witnesses: vec![
                 Witness { pub_key: alice.get_public_key(), signature: String::new() },
                 Witness { pub_key: bob.get_public_key(), signature: String::new() },
@@ -1284,5 +1302,54 @@ mod tests {
         cb.id = cb.calculate_hash();
         assert!(!cb.verify_signatures());
         assert!(!Blockchain::validate_tx(&cb, 1, &|_| None));
+    }
+
+    #[test]
+    fn test_back_to_back_payments_use_different_coins() {
+        let filename = "test_chain_back_to_back.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let alice = Wallet::new();
+        let bob = Wallet::new();
+        for h in 1..=3 {
+            bc.add_block(vec![Transaction::new_coinbase(&alice.get_address(), h)]);
+        }
+
+        // Each payment must pick a coin the previous (still unmined) one did not spend
+        for _ in 0..3 {
+            let (inputs, total) = bc.find_spendable_outputs(&alice.get_address(), COIN);
+            assert!(total >= COIN, "a free coin must remain");
+            assert!(bc.add_to_mempool(Transaction::new(inputs, &bob.get_address(), COIN, &alice)));
+        }
+        let (_, total) = bc.find_spendable_outputs(&alice.get_address(), COIN);
+        assert_eq!(total, 0, "all three coins are pending");
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_rewards_in_the_same_millisecond_stay_distinct() {
+        let filename = "test_chain_same_ms.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let miner = Wallet::new();
+
+        // Same miner, amount and timestamp: only the height tells them apart
+        let mut cb1 = Transaction::new_coinbase(&miner.get_address(), 1);
+        let mut cb2 = Transaction::new_coinbase(&miner.get_address(), 2);
+        cb2.timestamp = cb1.timestamp;
+        cb2.id = cb2.calculate_hash();
+        assert_ne!(cb1.id, cb2.id);
+        bc.add_block(vec![cb1.clone()]);
+        bc.add_block(vec![cb2]);
+        assert_eq!(bc.get_balance(&miner.get_address()), 100 * COIN, "both rewards must count");
+
+        // A reward must name its own block's height
+        assert!(!bc.validate_transaction(&cb1, 3), "height 1 reward in block 3");
+        cb1.height = None;
+        cb1.id = cb1.calculate_hash();
+        assert!(!bc.validate_transaction(&cb1, 1), "reward without height");
+
+        let _ = std::fs::remove_file(filename);
     }
 }
