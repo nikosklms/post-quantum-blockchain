@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use num_bigint::BigUint;
 use num_traits::Num;
 
@@ -81,14 +81,18 @@ impl Blockchain {
     /// Apply a block's transactions to the UTXO set.
     /// For each transaction: remove spent outputs, add new outputs.
     pub fn apply_block(&mut self, block: &Block) {
+        Self::apply_to(&mut self.utxo_set, block);
+    }
+
+    fn apply_to(utxo_set: &mut HashMap<UtxoKey, TxOutput>, block: &Block) {
         for tx in &block.transactions {
             // Remove spent UTXOs (skip for coinbase — no inputs)
             for input in &tx.inputs {
-                self.utxo_set.remove(&(input.txid.clone(), input.output_index));
+                utxo_set.remove(&(input.txid.clone(), input.output_index));
             }
             // Add new UTXOs
             for (i, output) in tx.outputs.iter().enumerate() {
-                self.utxo_set.insert(
+                utxo_set.insert(
                     (tx.id.clone(), i as u32),
                     output.clone(),
                 );
@@ -125,10 +129,21 @@ impl Blockchain {
     }
 
     /// Validate a transaction against the current UTXO set.
-    /// - Coinbase: check reward ≤ block_reward(height)
-    /// - Regular: check inputs exist, signatures valid, inputs ≥ outputs
     pub fn validate_transaction(&self, tx: &Transaction, block_height: u32) -> bool {
+        Self::validate_tx(tx, block_height, &|k| self.utxo_set.get(k).cloned())
+    }
+
+    /// Validate a transaction against any UTXO view (`utxo` looks up an unspent output).
+    /// - Coinbase: check reward ≤ block_reward(height)
+    /// - Regular: check inputs exist and are distinct, signatures valid, inputs ≥ outputs
+    fn validate_tx(tx: &Transaction, block_height: u32, utxo: &dyn Fn(&UtxoKey) -> Option<TxOutput>) -> bool {
         use crate::transaction::{MAX_INPUTS_PER_TX, MAX_OUTPUTS_PER_TX};
+
+        // Id must match content (signatures cover the id), also for coinbase
+        if tx.id != tx.calculate_hash() {
+            println!("Transaction rejected: id does not match content");
+            return false;
+        }
 
         // Size limits
         if tx.inputs.len() > MAX_INPUTS_PER_TX {
@@ -168,9 +183,14 @@ impl Blockchain {
 
         // 2. Check all inputs exist in UTXO set and are owned by the spender
         let mut input_total = 0.0;
+        let mut seen = HashSet::new();
         for input in &tx.inputs {
             let key = (input.txid.clone(), input.output_index);
-            match self.utxo_set.get(&key) {
+            if !seen.insert(key.clone()) {
+                println!("Transaction rejected: input ({}, {}) used twice", input.txid, input.output_index);
+                return false;
+            }
+            match utxo(&key) {
                 Some(utxo) => {
                     // The input's pub_key must match the UTXO's recipient
                     if utxo.recipient != input.pub_key {
@@ -215,17 +235,15 @@ impl Blockchain {
     }
 
     pub fn add_to_mempool(&mut self, transaction: Transaction) -> bool {
-        // Verify signatures
-        if !transaction.verify_signatures() {
-            println!("Transaction rejected: Invalid signature");
+        // Coinbase only ever comes from the miner of a block
+        if transaction.is_coinbase() {
+            println!("Transaction rejected: coinbase not allowed in mempool");
             return false;
         }
 
-        // Validate against UTXO set (skip for coinbase)
-        if !transaction.is_coinbase() {
-            if !self.validate_transaction(&transaction, self.chain.len() as u32) {
-                return false;
-            }
+        // Signatures, inputs and amounts
+        if !self.validate_transaction(&transaction, self.chain.len() as u32) {
+            return false;
         }
 
         // Check Mempool Capacity (DoS Protection)
@@ -260,7 +278,11 @@ impl Blockchain {
     }
 
     pub fn get_difficulty(&self) -> String {
-        let chain = &self.chain;
+        Self::difficulty_for(&self.chain)
+    }
+
+    /// Target the next block on top of `chain` must meet.
+    fn difficulty_for(chain: &[Block]) -> String {
         let last_block = chain.last().unwrap();
         
         // Initial target (match genesis)
@@ -327,34 +349,63 @@ impl Blockchain {
         Self::is_chain_valid(&self.chain)
     }
 
+    /// Replay the whole chain from genesis under the full block rules.
     fn is_chain_valid(chain: &[Block]) -> bool {
+        let mut utxos = HashMap::new();
         for i in 1..chain.len() {
-            let current = &chain[i];
-            let previous = &chain[i - 1];
-
-            if current.hash != current.calculate_hash() {
-                println!("Block {} has been tampered with!", current.index);
+            if !Self::check_block(&chain[i], &chain[i - 1], &Self::difficulty_for(&chain[..i]), &utxos) {
                 return false;
             }
+            Self::apply_to(&mut utxos, &chain[i]);
+        }
+        true
+    }
 
-            // Verify Merkle Root
-            let calculated_root = Block::calculate_merkle_root(&current.transactions);
-            if current.merkle_root != calculated_root {
-                println!("Block {} has invalid Merkle Root!", current.index);
+    /// Every consensus rule for `block` on top of `prev`, checked against `utxos`
+    /// (the unspent outputs before this block). Does not modify anything.
+    fn check_block(block: &Block, prev: &Block, difficulty: &str, utxos: &HashMap<UtxoKey, TxOutput>) -> bool {
+        if block.index != prev.index + 1 || block.previous_hash != prev.hash {
+            println!("Block {} is not linked to the previous block!", block.index);
+            return false;
+        }
+        if block.hash != block.calculate_hash() {
+            println!("Block {} hash does not match its header!", block.index);
+            return false;
+        }
+        if block.merkle_root != Block::calculate_merkle_root(&block.transactions) {
+            println!("Block {} has invalid Merkle Root!", block.index);
+            return false;
+        }
+        if !block.is_valid(difficulty) {
+            println!("Block {} has invalid PoW", block.index);
+            return false;
+        }
+        let size = serde_json::to_vec(block).map(|b| b.len()).unwrap_or(usize::MAX);
+        if size > crate::block::MAX_BLOCK_SIZE {
+            println!("Rejected block {}: size {} exceeds max {}", block.index, size, crate::block::MAX_BLOCK_SIZE);
+            return false;
+        }
+
+        // Transactions in order; later ones may spend earlier ones' outputs, never the same input twice
+        let mut spent: HashSet<UtxoKey> = HashSet::new();
+        let mut created: HashMap<UtxoKey, TxOutput> = HashMap::new();
+        for (i, tx) in block.transactions.iter().enumerate() {
+            if tx.is_coinbase() && i != 0 {
+                println!("Block {} has a coinbase that is not the first transaction", block.index);
                 return false;
             }
-
-            if current.previous_hash != previous.hash {
-                println!("Block {} is not linked to the previous block!", current.index);
+            let lookup = |k: &UtxoKey| {
+                if spent.contains(k) { None } else { created.get(k).or_else(|| utxos.get(k)).cloned() }
+            };
+            if !Self::validate_tx(tx, block.index, &lookup) {
+                println!("Block {} contains invalid transaction (index {})", block.index, i);
                 return false;
             }
-
-            // Verify all transaction signatures
-            for (t_idx, tx) in current.transactions.iter().enumerate() {
-                if !tx.verify_signatures() {
-                    println!("Block {} contains invalid transaction (index {})", current.index, t_idx);
-                    return false;
-                }
+            for input in &tx.inputs {
+                spent.insert((input.txid.clone(), input.output_index));
+            }
+            for (j, output) in tx.outputs.iter().enumerate() {
+                created.insert((tx.id.clone(), j as u32), output.clone());
             }
         }
         true
@@ -436,18 +487,7 @@ impl Blockchain {
 
         // Direct link: block is the next in sequence
         if block.index == tip.index + 1 && block.previous_hash == tip.hash {
-         // 2. Proof of Work check
-        // Check against the difficulty expected for THIS block
-        // (which is calculated from the chain state *before* this block is added)
-        if !block.is_valid(&self.get_difficulty()) {
-             println!("Block {} has invalid PoW", block.index);
-             return AddBlockResult::Invalid;
-        }    
-            // Check block size
-            let block_bytes = serde_json::to_vec(&block).unwrap_or_default();
-            if block_bytes.len() > crate::block::MAX_BLOCK_SIZE {
-                println!("Rejected block {}: size {} exceeds max {}",
-                    block.index, block_bytes.len(), crate::block::MAX_BLOCK_SIZE);
+            if !Self::check_block(&block, tip, &self.get_difficulty(), &self.utxo_set) {
                 return AddBlockResult::Invalid;
             }
             self.apply_block(&block);
@@ -548,7 +588,7 @@ impl Blockchain {
             let next_idx = self.chain.last().unwrap().index + 1;
             if let Some(block) = self.pending_blocks.remove(&next_idx) {
                 let tip = self.chain.last().unwrap();
-                if block.previous_hash == tip.hash && block.hash == block.calculate_hash() {
+                if Self::check_block(&block, tip, &self.get_difficulty(), &self.utxo_set) {
                     println!("🔗 Linking buffered block {}", next_idx);
                     self.apply_block(&block);
                     self.chain.push(block.clone());
@@ -862,5 +902,77 @@ mod tests {
         let _ = std::fs::remove_file(filename);
         let _ = std::fs::remove_file(filename_b);
         let _ = std::fs::remove_file("common.json");
+    }
+
+    // ── Consensus Hole Tests ─────────────────────────────────────────────
+
+    /// A block on top of genesis paying `amount` to `to`, optionally mined.
+    fn block_paying(bc: &Blockchain, to: &str, amount: f64, mine: bool) -> Block {
+        let mut coinbase = Transaction::new_coinbase(to, 1);
+        coinbase.outputs[0].amount = amount;
+        coinbase.id = coinbase.calculate_hash();
+        let tip = bc.chain.last().unwrap();
+        let mut block = Block::new(1, vec![coinbase], tip.hash.clone(), bc.get_difficulty());
+        if mine {
+            block.mine_block(&std::sync::atomic::AtomicBool::new(false));
+        }
+        block
+    }
+
+    #[test]
+    fn test_forged_blocks_rejected() {
+        let filename = "test_chain_forged.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let eve = Wallet::new();
+
+        // Fake hash, no mining work
+        let mut fake = block_paying(&bc, &eve.get_public_key(), 50.0, false);
+        fake.hash = format!("{:064x}", 1);
+        assert_eq!(bc.try_add_block(fake), AddBlockResult::Invalid);
+
+        // Real work, but the coinbase pays far more than the reward
+        let greedy = block_paying(&bc, &eve.get_public_key(), 1_000_000.0, true);
+        assert_eq!(bc.try_add_block(greedy), AddBlockResult::Invalid);
+
+        // Same block with an honest reward is accepted
+        let honest = block_paying(&bc, &eve.get_public_key(), 50.0, true);
+        assert_eq!(bc.try_add_block(honest), AddBlockResult::Added);
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_duplicate_input_rejected() {
+        let filename = "test_chain_dup_input.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let alice = Wallet::new();
+        let bob = Wallet::new();
+
+        bc.add_block(vec![Transaction::new_coinbase(&alice.get_public_key(), 1)]);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50.0);
+        let doubled = vec![inputs[0].clone(), inputs[0].clone()];
+        let tx = Transaction::new(doubled, &bob.get_public_key(), 100.0, &alice);
+
+        assert!(!bc.add_to_mempool(tx), "Same coin counted twice must be rejected");
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_coinbase_rejected_from_mempool() {
+        let filename = "test_chain_cb_mempool.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let eve = Wallet::new();
+
+        let mut coinbase = Transaction::new_coinbase(&eve.get_public_key(), 1);
+        coinbase.outputs[0].amount = 1e9;
+        coinbase.id = coinbase.calculate_hash();
+
+        assert!(!bc.add_to_mempool(coinbase));
+
+        let _ = std::fs::remove_file(filename);
     }
 }

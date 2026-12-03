@@ -225,9 +225,12 @@ impl Transaction {
         self.inputs.is_empty()
     }
 
-    /// Verify all input signatures.
-    /// For coinbase transactions, always returns true.
+    /// Verify the id matches the content, then all input signatures.
     pub fn verify_signatures(&self) -> bool {
+        // Signatures cover the id, so the id must be bound to the content
+        if self.id != self.calculate_hash() {
+            return false;
+        }
         if self.is_coinbase() {
             return true;
         }
@@ -303,6 +306,21 @@ mod tests {
         tx.id = tx.calculate_hash();
 
         // Signatures should now fail (signed with original id)
+        assert!(!tx.verify_signatures());
+    }
+
+    #[test]
+    fn test_redirected_outputs_with_old_id_fail() {
+        let alice = Wallet::new();
+        let bob = Wallet::new();
+        let eve = Wallet::new();
+
+        let utxo_inputs = vec![("aaa".to_string(), 0, 50.0)];
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30.0, &alice);
+
+        // Eve redirects the payment but keeps the signed id
+        tx.outputs[0].recipient = eve.get_public_key();
+
         assert!(!tx.verify_signatures());
     }
 
