@@ -1,35 +1,21 @@
-use fn_dsa::{
-    KeyPairGenerator, KeyPairGeneratorStandard, 
-    SigningKey, SigningKeyStandard, 
-    VerifyingKey, VerifyingKeyStandard, 
-    sign_key_size, vrfy_key_size, signature_size, 
-    FN_DSA_LOGN_512, DOMAIN_NONE, HASH_ID_RAW
-};
-use rand::rngs::OsRng;
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING};
 use std::fs;
 use std::io::Write;
 
+/// Algorithm ID: the first byte of every encoded public key, signature and wallet file.
+/// It lets a future scheme be added next to ML-DSA-65 without breaking existing keys.
+pub const ALG_ML_DSA_65: u8 = 1;
+
 #[derive(Clone)]
 pub struct Wallet {
-    // Store raw bytes for Falcon keys
-    secret_key: Vec<u8>,
-    public_key: Vec<u8>,
+    key_pair: PqdsaKeyPair,
 }
 
 impl Wallet {
-    /// Generate a new random wallet with Falcon-512 keys
+    /// Generate a new random wallet with an ML-DSA-65 (FIPS 204) key pair
     pub fn new() -> Self {
-        // Falcon (fn-dsa-512)
-        let mut kg = KeyPairGeneratorStandard::default();
-        let mut secret_key = vec![0u8; sign_key_size(FN_DSA_LOGN_512)];
-        let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_512)];
-        
-        kg.keygen(FN_DSA_LOGN_512, &mut OsRng, &mut secret_key, &mut public_key);
-
-        Self {
-            secret_key,
-            public_key,
-        }
+        let key_pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).expect("ML-DSA key generation failed");
+        Self { key_pair }
     }
 
     /// Load the wallet, or create one only if the file does not exist.
@@ -51,71 +37,65 @@ impl Wallet {
         }
     }
 
-    /// Save wallet keys to a new file (raw secret key bytes, then public key bytes).
+    /// Save the wallet to a new file: algorithm ID byte, then the private key as PKCS#8 v1 (seed form).
     /// Fails if the file already exists; readable by the owner only.
     pub fn save_to_file(&self, path: &str) -> std::io::Result<()> {
+        let pkcs8 = self.key_pair.to_pkcs8v1()
+            .map_err(|_| std::io::Error::other("cannot serialize ML-DSA key"))?;
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(path)?;
-        f.write_all(&self.secret_key)?;
-        f.write_all(&self.public_key)?;
-        Ok(())
+        f.write_all(&[ALG_ML_DSA_65])?;
+        f.write_all(pkcs8.as_ref())?;
+        f.sync_all()
     }
 
     /// Load wallet from a file
     pub fn load_from_file(path: &str) -> std::io::Result<Self> {
         let data = fs::read(path)?;
-        
-        // Falcon SK (~1281) + Falcon PK (~897)
-        let sk_size = sign_key_size(FN_DSA_LOGN_512);
-        let vk_size = vrfy_key_size(FN_DSA_LOGN_512);
-        let total_size = sk_size + vk_size;
-
-        if data.len() < total_size {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "File too short"));
+        let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
+        match data.split_first() {
+            Some((&ALG_ML_DSA_65, pkcs8)) => {
+                let key_pair = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, pkcs8)
+                    .map_err(|e| invalid(&format!("bad ML-DSA-65 key: {}", e)))?;
+                Ok(Self { key_pair })
+            }
+            _ => Err(invalid("unknown wallet format (old Falcon wallets are not supported)")),
         }
-        
-        let (secret_key, public_key) = data.split_at(sk_size);
-        
-        Ok(Self {
-            secret_key: secret_key.to_vec(),
-            public_key: public_key[..vk_size].to_vec(),
-        })
     }
 
-    /// Sign a message (byte slice) and return the signature as a hex string
+    /// Sign a message and return the algorithm ID plus signature, hex encoded
     pub fn sign(&self, message: &[u8]) -> String {
-        let mut sk = SigningKeyStandard::decode(&self.secret_key).expect("Invalid Falcon Key");
-        let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_512)];
-        sk.sign(&mut OsRng, &DOMAIN_NONE, &HASH_ID_RAW, message, &mut signature);
-        
+        let mut signature = vec![0u8; 1 + ML_DSA_65_SIGNING.signature_len()];
+        signature[0] = ALG_ML_DSA_65;
+        self.key_pair.sign(message, &mut signature[1..]).expect("ML-DSA signing failed");
         hex::encode(signature)
     }
 
-    /// Get the public key as a hex string
+    /// Get the algorithm ID plus raw public key, hex encoded. This is also the address.
     pub fn get_public_key(&self) -> String {
-        hex::encode(&self.public_key)
+        let mut bytes = vec![ALG_ML_DSA_65];
+        bytes.extend_from_slice(self.key_pair.public_key().as_ref());
+        hex::encode(bytes)
     }
 
-    /// Verify a signature for a given message and public key (static helper)
+    /// Verify a signature for a given message and public key (static helper).
+    /// Only the canonical encoding is accepted: matching algorithm IDs and exact raw lengths,
+    /// so one key has exactly one address.
     pub fn verify(message: &[u8], signature_hex: &str, public_key_hex: &str) -> bool {
-        let pub_bytes = match hex::decode(public_key_hex) {
-            Ok(b) => b,
-            Err(_) => return false,
+        let (Ok(pub_bytes), Ok(sig_bytes)) = (hex::decode(public_key_hex), hex::decode(signature_hex)) else {
+            return false;
         };
-        let sig_bytes = match hex::decode(signature_hex) {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-
-        let vk = match VerifyingKeyStandard::decode(&pub_bytes) {
-            Some(k) => k,
-            None => return false,
-        };
-        
-        vk.verify(&sig_bytes, &DOMAIN_NONE, &HASH_ID_RAW, message)
+        match (pub_bytes.split_first(), sig_bytes.split_first()) {
+            (Some((&ALG_ML_DSA_65, pk)), Some((&ALG_ML_DSA_65, sig)))
+                if pk.len() == ML_DSA_65_SIGNING.public_key_len() && sig.len() == ML_DSA_65_SIGNING.signature_len() =>
+            {
+                UnparsedPublicKey::new(&ML_DSA_65, pk).verify(message, sig).is_ok()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -145,5 +125,64 @@ mod tests {
         assert_eq!(created.get_public_key(), loaded.get_public_key());
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_sign_and_verify_round_trip() {
+        let alice = Wallet::new();
+        let bob = Wallet::new();
+        let sig = alice.sign(b"pay bob 5");
+
+        assert!(Wallet::verify(b"pay bob 5", &sig, &alice.get_public_key()));
+        assert!(!Wallet::verify(b"pay bob 6", &sig, &alice.get_public_key()), "other message");
+        assert!(!Wallet::verify(b"pay bob 5", &sig, &bob.get_public_key()), "other key");
+    }
+
+    #[test]
+    fn test_only_canonical_encoding_verifies() {
+        let alice = Wallet::new();
+        let sig = alice.sign(b"msg");
+        let pk = alice.get_public_key();
+
+        // Unknown algorithm ID on the key or the signature
+        assert!(!Wallet::verify(b"msg", &sig, &format!("02{}", &pk[2..])));
+        assert!(!Wallet::verify(b"msg", &format!("02{}", &sig[2..]), &pk));
+        // Extra or missing bytes
+        assert!(!Wallet::verify(b"msg", &sig, &format!("{pk}00")));
+        assert!(!Wallet::verify(b"msg", &format!("{sig}00"), &pk));
+        assert!(!Wallet::verify(b"msg", &sig[..sig.len() - 2], &pk));
+        // Sizes: 1 ID byte + ML-DSA-65 key (1952) and signature (3309)
+        assert_eq!(pk.len(), 2 * (1 + 1952));
+        assert_eq!(sig.len(), 2 * (1 + 3309));
+    }
+
+    /// NIST ACVP known-answer tests: proves aws-lc-rs computes ML-DSA-65 exactly as FIPS 204 says.
+    #[test]
+    fn test_nist_ml_dsa_65_vectors() {
+        use aws_lc_rs::encoding::AsRawBytes;
+        use sha2::{Digest, Sha256};
+
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("test_vectors/ml_dsa_65_nist.json")).unwrap();
+        let unhex = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+        let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+
+        // keyGen: the same seed must give exactly NIST's public and private key
+        let keygen = doc["keygen"].as_array().unwrap();
+        assert_eq!(keygen.len(), 25);
+        for case in keygen {
+            let kp = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &unhex(&case["seed"])).unwrap();
+            let sk = kp.private_key().as_raw_bytes().unwrap();
+            assert_eq!(sha(kp.public_key().as_ref()), case["pk_sha256"].as_str().unwrap().to_lowercase(), "pk, tcId {}", case["tcId"]);
+            assert_eq!(sha(sk.as_ref()), case["sk_sha256"].as_str().unwrap().to_lowercase(), "sk, tcId {}", case["tcId"]);
+        }
+
+        // sigVer: verification must give NIST's verdict, also through our encoding
+        for case in doc["sigver"].as_array().unwrap() {
+            let pk = format!("{:02x}{}", ALG_ML_DSA_65, case["pk"].as_str().unwrap());
+            let sig = format!("{:02x}{}", ALG_ML_DSA_65, case["signature"].as_str().unwrap());
+            let ok = Wallet::verify(&unhex(&case["message"]), &sig, &pk);
+            assert_eq!(ok, case["testPassed"].as_bool().unwrap(), "sigVer tcId {}", case["tcId"]);
+        }
     }
 }
