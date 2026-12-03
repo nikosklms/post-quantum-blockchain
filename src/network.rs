@@ -327,41 +327,17 @@ pub enum NetworkMessage {
     MempoolTxs { transactions: Vec<Transaction> },
 }
 
-pub fn publish_block(swarm: &mut Swarm<BlockchainBehaviour>, block: Block) {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let id: u64 = rng.r#gen();
-
-    let msg = NetworkMessage::Block { block, request_id: id.to_string() };
-    let json = serde_json::to_string(&msg).expect("Failed to serialize block");
-    let topic = get_topic();
-    if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes()) {
-        println!("Failed to publish block: {:?}", e);
+/// Serialize and broadcast a message on the topic; failures are only logged.
+pub fn publish(swarm: &mut Swarm<BlockchainBehaviour>, msg: &NetworkMessage) {
+    let json = serde_json::to_string(msg).expect("Failed to serialize message");
+    if let Err(e) = swarm.behaviour_mut().gossipsub.publish(get_topic(), json.as_bytes()) {
+        println!("Failed to publish message: {:?}", e);
     }
 }
 
-pub fn publish_transaction(swarm: &mut Swarm<BlockchainBehaviour>, tx: Transaction) {
-    let msg = NetworkMessage::Transaction(tx);
-    let json = serde_json::to_string(&msg).expect("Failed to serialize transaction");
-    let topic = get_topic();
-    if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes()) {
-        println!("Failed to publish transaction: {:?}", e);
-    }
-}
-
-pub fn publish_mempool_request(swarm: &mut Swarm<BlockchainBehaviour>) {
-    let msg = NetworkMessage::RequestMempool;
-    let json = serde_json::to_string(&msg).expect("Failed to serialize");
-    let topic = get_topic();
-    let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
-}
-
-pub fn publish_mempool_txs(swarm: &mut Swarm<BlockchainBehaviour>, transactions: Vec<Transaction>) {
-    if transactions.is_empty() { return; }
-    let msg = NetworkMessage::MempoolTxs { transactions };
-    let json = serde_json::to_string(&msg).expect("Failed to serialize");
-    let topic = get_topic();
-    let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
+/// Random id so repeated requests are not dropped as gossip duplicates.
+pub fn random_id() -> String {
+    rand::random::<u64>().to_string()
 }
 
 // ─── Event Handling ───────────────────────────────────────────────────────────
@@ -531,9 +507,7 @@ pub fn handle_swarm_event(
                                 height: best.index,
                                 request_id,
                             };
-                            let json = serde_json::to_string(&msg).expect("ser");
-                            let topic = get_topic();
-                            let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
+                            publish(swarm, &msg);
                             false
                         }
 
@@ -605,7 +579,7 @@ pub fn handle_swarm_event(
                         Ok(NetworkMessage::RequestMempool) => {
                             if !blockchain.mempool.is_empty() {
                                 println!("📤 Sending {} mempool txs to peers", blockchain.mempool.len());
-                                publish_mempool_txs(swarm, blockchain.mempool.clone());
+                                publish(swarm, &NetworkMessage::MempoolTxs { transactions: blockchain.mempool.clone() });
                             }
                             false
                         }
@@ -634,15 +608,9 @@ pub fn handle_swarm_event(
                 gossipsub::Event::Subscribed { peer_id, topic: _ } => {
                     // New peer joined topic → ask for their chain height + mempool
                     println!("🔄 New peer {} subscribed. Asking for chain status...", peer_id);
-                    use rand::Rng;
-                    let mut rng = rand::thread_rng();
-                    let id: u64 = rng.r#gen();
-                    let msg = NetworkMessage::RequestChain { request_id: id.to_string() };
-                    let json = serde_json::to_string(&msg).expect("ser");
-                    let t = get_topic();
-                    let _ = swarm.behaviour_mut().gossipsub.publish(t, json.as_bytes());
+                    publish(swarm, &NetworkMessage::RequestChain { request_id: random_id() });
                     // Also request mempool from peers
-                    publish_mempool_request(swarm);
+                    publish(swarm, &NetworkMessage::RequestMempool);
                     false
                 }
 

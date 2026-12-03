@@ -546,13 +546,6 @@ impl Blockchain {
                 return Some(block.index);
             }
         }
-        // If no match, maybe genesis? (Genesis should be in locators if chain is short)
-        // Or if locators didn't reach genesis, we might default to 0 if we assume same genesis.
-        if let Some(genesis) = self.chain.first() {
-             if locators.contains(&genesis.hash) {
-                 return Some(0);
-             }
-        }
         None
     }
 
@@ -561,17 +554,7 @@ impl Blockchain {
     pub fn rebuild_utxo_set(&mut self) {
         self.utxo_set.clear();
         for block in &self.chain {
-            for tx in &block.transactions {
-                for input in &tx.inputs {
-                    self.utxo_set.remove(&(input.txid.clone(), input.output_index));
-                }
-                for (i, output) in tx.outputs.iter().enumerate() {
-                    self.utxo_set.insert(
-                        (tx.id.clone(), i as u32),
-                        output.clone(),
-                    );
-                }
-            }
+            Self::apply_to(&mut self.utxo_set, block);
         }
     }
 
@@ -582,7 +565,7 @@ impl Blockchain {
         let tip = self.chain.last().unwrap();
 
         // Already have this exact block?
-        if tip.hash == block.hash || self.chain.iter().any(|b| b.hash == block.hash) {
+        if self.chain.iter().any(|b| b.hash == block.hash) {
             return AddBlockResult::Exists;
         }
 
@@ -914,7 +897,7 @@ mod tests {
     fn test_insufficient_balance_rejected() {
         let filename = "test_chain_balance.json";
         let _ = std::fs::remove_file(filename);
-        let mut bc = Blockchain::new(filename);
+        let bc = Blockchain::new(filename);
         let alice = Wallet::new();
 
         // Alice has 0 balance — no coinbase

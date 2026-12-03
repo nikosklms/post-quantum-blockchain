@@ -120,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 blockchain.try_add_block(mined_block.clone());
                 let balance = blockchain.get_balance(&public_key);
                 println!("Block published to network. Your balance: {} coins", format_amount(balance));
-                network::publish_block(&mut swarm, mined_block);
+                network::publish(&mut swarm, &network::NetworkMessage::Block { block: mined_block, request_id: network::random_id() });
 
                 // If executing a batch, start the next one immediately
                 current_mining_cancellation_token = None;
@@ -173,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         blockchain.add_to_mempool(tx.clone());
-                        network::publish_transaction(&mut swarm, tx);
+                        network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
                         println!("Broadcasted to network.");
                     }
 
@@ -229,7 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         blockchain.add_to_mempool(tx.clone());
-                        network::publish_transaction(&mut swarm, tx);
+                        network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
                         println!("Broadcasted to network.");
                     }
 
@@ -319,13 +319,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "sync" => {
                         println!("Requesting chain status from peers...");
                         // Just send RequestChain — tick() will do the work
-                        use rand::Rng;
-                        let mut rng = rand::thread_rng();
-                        let id: u64 = rng.r#gen();
-                        let msg = network::NetworkMessage::RequestChain { request_id: id.to_string() };
-                        let json = serde_json::to_string(&msg).expect("ser");
-                        let topic = network::get_topic();
-                        let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
+                        network::publish(&mut swarm, &network::NetworkMessage::RequestChain { request_id: network::random_id() });
                         println!("Sync scheduler active ({})", sync_manager.status());
                     }
 
