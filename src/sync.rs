@@ -14,3 +14,16 @@ pub struct SyncRequest {
 pub struct SyncResponse {
     pub blocks: Vec<Block>,
 }
+
+/// Direct question to one connected peer (instead of a broadcast to the whole network)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PeerRequest {
+    Status,
+    Mempool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PeerResponse {
+    Status { height: u32 },
+    Mempool(Vec<crate::transaction::Transaction>),
+}

@@ -6,7 +6,7 @@ use num_traits::Num;
 
 use crate::transaction::Transaction;
 
-pub const MAX_BLOCK_SIZE: usize = 4_000_000; // 4 MB max block size (Falcon signatures are larger)
+pub const MAX_BLOCK_SIZE: usize = 4_000_000; // 4 MB max block size (post-quantum keys and signatures are large)
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {

@@ -10,15 +10,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct TxInput {
     pub txid: String,        // Hash of the transaction that created the UTXO
     pub output_index: u32,   // Which output of that transaction (0, 1, 2...)
-    pub signature: String,   // Proof that the spender owns this UTXO
-    pub pub_key: String,     // Spender's public key (for verification)
+    pub witness: u32,        // Index into Transaction::witnesses of the key that owns this UTXO
+}
+
+/// One owner's proof: their public key and one signature over the transaction id.
+/// All inputs of the same owner share it, so a key and signature appear once per owner, not per input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Witness {
+    pub pub_key: String,     // Owner's public key; its address must own every input that points here
+    pub signature: String,   // Signature over the transaction id
 }
 
 /// A new coin created by a transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TxOutput {
-    pub amount: f64,         // Value of this coin
-    pub recipient: String,   // Owner's public key (who can spend this)
+    pub amount: u64,         // Value of this coin, in units (1 coin = COIN units)
+    pub recipient: String,   // Owner's address (hash of their public key, see Wallet::address_of)
 }
 
 /// A UTXO-based transaction: destroys old coins (inputs) and creates new ones (outputs).
@@ -28,22 +35,50 @@ pub struct Transaction {
     pub inputs: Vec<TxInput>,      // Coins being spent (destroyed)
     pub outputs: Vec<TxOutput>,    // Coins being created
     pub timestamp: u128,
+    pub witnesses: Vec<Witness>,   // One per owner of the inputs; empty for coinbase
+    /// Coinbase only: the height of its block. Part of the id, so two rewards are never identical
+    /// (same miner, amount and millisecond would otherwise give the same id and overwrite each other).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 // ─── Block Reward with Halving ────────────────────────────────────────────────
 
-const INITIAL_REWARD: f64 = 50.0;
+/// Smallest units per coin. Amounts are whole units so sums are exact.
+pub const COIN: u64 = 100_000_000;
+const INITIAL_REWARD: u64 = 50 * COIN;
 const HALVING_INTERVAL: u32 = 1000;  // halves every 1000 blocks (fast for testing)
 pub const MAX_OUTPUTS_PER_TX: usize = 256;
 pub const MAX_INPUTS_PER_TX: usize = 256;
 
 /// Calculate the mining reward for a given block height.
-pub fn block_reward(height: u32) -> f64 {
+pub fn block_reward(height: u32) -> u64 {
     let halvings = height / HALVING_INTERVAL;
     if halvings >= 64 {
-        return 0.0; // reward vanishes after 64 halvings
+        return 0; // reward vanishes after 64 halvings
     }
-    INITIAL_REWARD / (2_u64.pow(halvings) as f64)
+    INITIAL_REWARD >> halvings
+}
+
+/// Parse a user amount in coins ("1.5") into units. At most 8 decimals; no sign, no exponent.
+pub fn parse_amount(s: &str) -> Option<u64> {
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && frac.is_empty()) || frac.len() > 8 || !digits(whole) || !digits(frac) {
+        return None;
+    }
+    let whole: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let frac: u64 = if frac.is_empty() { 0 } else { format!("{:0<8}", frac).parse().ok()? };
+    whole.checked_mul(COIN)?.checked_add(frac)
+}
+
+/// Show units as coins, e.g. 150000000 -> "1.5".
+pub fn format_amount(units: u64) -> String {
+    let frac = units % COIN;
+    if frac == 0 {
+        return (units / COIN).to_string();
+    }
+    format!("{}.{}", units / COIN, format!("{:08}", frac).trim_end_matches('0'))
 }
 
 // ─── Transaction Implementation ──────────────────────────────────────────────
@@ -68,6 +103,8 @@ impl Transaction {
             inputs: vec![],  // no inputs — coinbase
             outputs,
             timestamp,
+            witnesses: vec![],
+            height: Some(block_height),
         };
         tx.id = tx.calculate_hash();
         tx
@@ -76,80 +113,25 @@ impl Transaction {
     /// Create a regular transaction that spends existing UTXOs.
     ///
     /// `utxo_inputs`: the UTXOs being spent  — Vec<(txid, output_index, amount)>
-    /// `to`: recipient public key
-    /// `amount`: how much to send
-    /// `wallet`: sender's wallet (for signing)
-    ///
     /// Automatically creates a change output if inputs > amount.
-    pub fn new(
-        utxo_inputs: Vec<(String, u32, f64)>,
-        to: &str,
-        amount: f64,
-        wallet: &Wallet,
-    ) -> Self {
-        let sender_key = wallet.get_public_key();
-        let input_total: f64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
-
-        // Build outputs
-        let mut outputs = vec![TxOutput {
-            amount,
-            recipient: to.to_string(),
-        }];
-
-        // Change back to sender if inputs > amount
-        let change = input_total - amount;
-        if change > 0.0001 {
-            outputs.push(TxOutput {
-                amount: change,
-                recipient: sender_key.clone(),
-            });
-        }
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis();
-
-        // Build inputs (unsigned first, then sign)
-        let inputs: Vec<TxInput> = utxo_inputs
-            .iter()
-            .map(|(txid, idx, _)| TxInput {
-                txid: txid.clone(),
-                output_index: *idx,
-                signature: String::new(), // placeholder
-                pub_key: sender_key.clone(),
-            })
-            .collect();
-
-        let mut tx = Transaction {
-            id: String::new(),
-            inputs,
-            outputs,
-            timestamp,
-        };
-        tx.id = tx.calculate_hash();
-
-        // Sign each input
-        for i in 0..tx.inputs.len() {
-            tx.inputs[i].signature = wallet.sign(tx.id.as_bytes());
-        }
-
-        tx
+    pub fn new(utxo_inputs: Vec<(String, u32, u64)>, to: &str, amount: u64, wallet: &Wallet) -> Self {
+        Self::new_multi(utxo_inputs, vec![(to, amount)], wallet)
     }
 
     /// Create a transaction with multiple recipients (like Bitcoin's sendmany).
     ///
     /// `utxo_inputs`: UTXOs being spent — Vec<(txid, output_index, amount)>
-    /// `recipients`: list of (recipient_pubkey, amount)
+    /// `recipients`: list of (recipient_address, amount)
     /// `wallet`: sender's wallet (for signing)
     pub fn new_multi(
-        utxo_inputs: Vec<(String, u32, f64)>,
-        recipients: Vec<(&str, f64)>,
+        utxo_inputs: Vec<(String, u32, u64)>,
+        recipients: Vec<(&str, u64)>,
         wallet: &Wallet,
     ) -> Self {
         let sender_key = wallet.get_public_key();
-        let input_total: f64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
-        let output_total: f64 = recipients.iter().map(|(_, a)| a).sum();
+        let sender_address = wallet.get_address();
+        let input_total: u64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
+        let output_total: u64 = recipients.iter().map(|(_, a)| a).sum();
 
         // Build recipient outputs
         let mut outputs: Vec<TxOutput> = recipients
@@ -161,11 +143,11 @@ impl Transaction {
             .collect();
 
         // Change back to sender
-        let change = input_total - output_total;
-        if change > 0.0001 {
+        let change = input_total.saturating_sub(output_total);
+        if change > 0 {
             outputs.push(TxOutput {
                 amount: change,
-                recipient: sender_key.clone(),
+                recipient: sender_address,
             });
         }
 
@@ -179,8 +161,7 @@ impl Transaction {
             .map(|(txid, idx, _)| TxInput {
                 txid: txid.clone(),
                 output_index: *idx,
-                signature: String::new(),
-                pub_key: sender_key.clone(),
+                witness: 0,
             })
             .collect();
 
@@ -189,12 +170,12 @@ impl Transaction {
             inputs,
             outputs,
             timestamp,
+            witnesses: vec![],
+            height: None,
         };
         tx.id = tx.calculate_hash();
-
-        for i in 0..tx.inputs.len() {
-            tx.inputs[i].signature = wallet.sign(tx.id.as_bytes());
-        }
+        // One signature covers every input: they all belong to this wallet
+        tx.witnesses.push(Witness { pub_key: sender_key, signature: wallet.sign(tx.id.as_bytes()) });
 
         tx
     }
@@ -203,10 +184,11 @@ impl Transaction {
     pub fn calculate_hash(&self) -> String {
         let mut hasher = Sha256::new();
 
-        // Hash inputs (txid + index)
+        // Hash inputs (txid + index + which witness owns it)
         for inp in &self.inputs {
             hasher.update(inp.txid.as_bytes());
             hasher.update(inp.output_index.to_le_bytes());
+            hasher.update(inp.witness.to_le_bytes());
         }
 
         // Hash outputs (amount + recipient)
@@ -216,6 +198,9 @@ impl Transaction {
         }
 
         hasher.update(self.timestamp.to_le_bytes());
+        if let Some(height) = self.height {
+            hasher.update(height.to_le_bytes());
+        }
 
         format!("{:x}", hasher.finalize())
     }
@@ -225,21 +210,34 @@ impl Transaction {
         self.inputs.is_empty()
     }
 
-    /// Verify all input signatures.
-    /// For coinbase transactions, always returns true.
+    /// Verify the id matches the content and the witnesses are well-formed and valid:
+    /// every input points to an existing witness, every witness is used, no key appears twice,
+    /// and each witness's signature over the id verifies. Coinbase has no witnesses.
+    /// Whether a witness's key owns the inputs is checked against the UTXO set by the caller.
     pub fn verify_signatures(&self) -> bool {
+        // Signatures cover the id, so the id must be bound to the content
+        if self.id != self.calculate_hash() {
+            return false;
+        }
         if self.is_coinbase() {
-            return true;
+            return self.witnesses.is_empty();
         }
 
+        let mut used = vec![false; self.witnesses.len()];
         for input in &self.inputs {
-            if !Wallet::verify(self.id.as_bytes(), &input.signature, &input.pub_key) {
-                return false;
+            match used.get_mut(input.witness as usize) {
+                Some(u) => *u = true,
+                None => return false,
             }
         }
-        true
+        // Unused or repeated witnesses would only pad the transaction
+        let distinct: std::collections::HashSet<&str> = self.witnesses.iter().map(|w| w.pub_key.as_str()).collect();
+        if used.contains(&false) || distinct.len() != self.witnesses.len() {
+            return false;
+        }
+
+        self.witnesses.iter().all(|w| Wallet::verify(self.id.as_bytes(), &w.signature, &w.pub_key))
     }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
-

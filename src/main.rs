@@ -7,7 +7,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-use transaction::Transaction;
+use transaction::{Transaction, parse_amount, format_amount};
 use blockchain::Blockchain;
 use wallet::Wallet;
 
@@ -56,14 +56,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut blockchain = Blockchain::new(chain_path.to_str().unwrap());
 
     // Load or create wallet
-    let wallet = Wallet::new_from_file(wallet_path.to_str().unwrap());
+    let wallet = Wallet::new_from_file(wallet_path.to_str().unwrap())?;
     
-    let public_key = wallet.get_public_key();
-    println!("Public Key: {}", public_key);
+    let address = wallet.get_address();
+    println!("Address: {}", address);
     println!("(Start mining to earn coins!)");
 
     // Create and configure the P2P swarm
-    let mut swarm = network::create_swarm()?;
+    let node_key = network::load_or_create_node_key(&data_dir.join("node_key"))?;
+    let mut swarm = network::create_swarm(node_key, !args.iter().any(|a| a == "--no-mdns"))?;
 
     // Create peer health tracker
     let mut peer_tracker = network::PeerHealthTracker::new(
@@ -77,15 +78,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check for stale peers every 1 second
     let mut check_interval = interval(Duration::from_secs(1));
 
-    // Re-broadcast mempool transactions every 30 seconds
-    let mut rebroadcast_interval = interval(Duration::from_secs(30));
+    // Ask connected peers for their height every 30 seconds, so a missed block broadcast
+    // cannot leave this node behind until the next block.
+    let mut status_interval = interval(Duration::from_secs(30));
 
     // Subscribe to the blocks topic
     let topic = network::get_topic();
     swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
 
-    // Listen on all interfaces, random port
-    swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+    // Listen on all interfaces; a public node needs a fixed --port others can reach
+    let port = match args.iter().position(|a| a == "--port") {
+        Some(idx) => args.get(idx + 1).and_then(|p| p.parse::<u16>().ok()).ok_or("--port needs a number")?,
+        None => 0,
+    };
+    swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{port}").parse()?)?;
+    println!("Peer ID: {}", swarm.local_peer_id());
+    // A public address we know we have (port forwarding, or a server's IP): serve the DHT right away
+    for addr in args.windows(2).filter(|w| w[0] == "--external").map(|w| &w[1]) {
+        swarm.add_external_address(addr.parse().map_err(|e| format!("bad --external {addr}: {e}"))?);
+    }
+
+    // Join the network through the bootstrap nodes and any --peer <multiaddr>; the DHT finds the rest
+    let extra_peers = args.windows(2).filter(|w| w[0] == "--peer").map(|w| w[1].as_str());
+    let bootstrap: Vec<libp2p::Multiaddr> = network::BOOTSTRAP_PEERS.iter().copied().chain(extra_peers)
+        .filter_map(|addr| addr.parse().map_err(|e| println!("Bad peer address {addr}: {e}")).ok())
+        .collect();
+    network::dial_missing(&mut swarm, &bootstrap);
 
     println!("\nBlockchain P2P Node Started!");
     println!("Commands:");
@@ -116,19 +134,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         select! {
             // Handle mined block from the background thread
             Some(mined_block) = mining_receiver.recv() => {
+                // A job cancelled just as it finished can still deliver a block for an old tip; the
+                // job that replaced it is still running, so leave its token and the batch count alone
+                if mined_block.previous_hash != blockchain.tip().hash {
+                    println!("Discarding mined block {}: the chain moved on", mined_block.index);
+                    continue;
+                }
+                current_mining_cancellation_token = None;
                 println!("⛏️  Block mined successfully! Hash: {}", mined_block.hash);
-                blockchain.try_add_block(mined_block.clone());
-                let balance = blockchain.get_balance(&public_key);
-                println!("Block published to network. Your balance: {} coins", balance);
-                network::publish_block(&mut swarm, mined_block);
+                match blockchain.try_add_block(mined_block.clone()) {
+                    blockchain::AddBlockResult::Added => {
+                        let balance = blockchain.get_balance(&address);
+                        println!("Block published to network. Your balance: {} coins", format_amount(balance));
+                        network::publish(&mut swarm, &network::NetworkMessage::Block { block: mined_block, request_id: network::random_id() });
+                    }
+                    other => println!("⚠️  Our own block was not accepted ({:?}); not publishing it.", other),
+                }
 
                 // If executing a batch, start the next one immediately
-                current_mining_cancellation_token = None;
                 if mining_batch_remaining > 0 {
                     mining_batch_remaining -= 1;
                     start_mining_job(
                         &blockchain, 
-                        &public_key, 
+                        &address, 
                         mining_sender.clone(), 
                         &mut current_mining_cancellation_token
                     );
@@ -148,33 +176,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("Usage: sendtoaddress <receiver> <amount>");
                             continue;
                         }
+                        if !Wallet::is_valid_address(parts[1]) {
+                            println!("Invalid address: {}", parts[1]);
+                            continue;
+                        }
 
-                        let amount: f64 = match parts[2].parse() {
-                            Ok(a) => a,
-                            Err(_) => {
-                                println!("Invalid amount.");
+                        let amount = match parse_amount(parts[2]) {
+                            Some(a) if a > 0 => a,
+                            _ => {
+                                println!("Invalid amount (use coins, up to 8 decimals).");
                                 continue;
                             }
                         };
 
-                        let (inputs, total) = blockchain.find_spendable_outputs(&public_key, amount);
+                        let (inputs, total) = blockchain.find_spendable_outputs(&address, amount);
                         if total < amount {
-                            println!("Insufficient balance! Have {}, need {}", total, amount);
+                            println!("Insufficient balance! Have {}, need {}", format_amount(total), format_amount(amount));
                             continue;
                         }
 
                         let tx = Transaction::new(inputs, parts[1], amount, &wallet);
 
                         let change = total - amount;
-                        if change > 0.0001 {
-                            println!("Transaction: {} → {} (change: {})", amount, parts[1], change);
+                        if change > 0 {
+                            println!("Transaction: {} → {} (change: {})", format_amount(amount), parts[1], format_amount(change));
                         } else {
-                            println!("Transaction: {} → {}", amount, parts[1]);
+                            println!("Transaction: {} → {}", format_amount(amount), parts[1]);
                         }
 
-                        blockchain.add_to_mempool(tx.clone());
-                        network::publish_transaction(&mut swarm, tx);
-                        println!("Broadcasted to network.");
+                        if blockchain.add_to_mempool(tx.clone()) {
+                            blockchain.save_mempool();
+                            network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
+                            println!("Broadcasted to network.");
+                        } else {
+                            println!("Transaction not sent.");
+                        }
                     }
 
                     "sendmany" => {
@@ -191,18 +227,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("Mismatch: {} addresses but {} amounts", addrs.len(), amounts.len());
                             continue;
                         }
+                        if let Some(bad) = addrs.iter().find(|a| !Wallet::is_valid_address(a)) {
+                            println!("Invalid address: {}", bad);
+                            continue;
+                        }
 
-                        let mut recipients: Vec<(&str, f64)> = Vec::new();
-                        let mut total_needed = 0.0;
+                        let mut recipients: Vec<(&str, u64)> = Vec::new();
+                        let mut total_needed: u64 = 0;
                         let mut parse_error = false;
 
                         for (addr, amt_str) in addrs.iter().zip(amounts.iter()) {
-                            match amt_str.parse::<f64>() {
-                                Ok(amt) => {
+                            match parse_amount(amt_str).filter(|&a| a > 0) {
+                                Some(amt) if total_needed.checked_add(amt).is_some() => {
                                     recipients.push((addr, amt));
                                     total_needed += amt;
                                 }
-                                Err(_) => {
+                                _ => {
                                     println!("Invalid amount: {}", amt_str);
                                     parse_error = true;
                                     break;
@@ -211,26 +251,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if parse_error { continue; }
 
-                        let (inputs, total) = blockchain.find_spendable_outputs(&public_key, total_needed);
+                        let (inputs, total) = blockchain.find_spendable_outputs(&address, total_needed);
                         if total < total_needed {
-                            println!("Insufficient balance! Have {}, need {}", total, total_needed);
+                            println!("Insufficient balance! Have {}, need {}", format_amount(total), format_amount(total_needed));
                             continue;
                         }
 
                         let tx = Transaction::new_multi(inputs, recipients.clone(), &wallet);
 
-                        println!("sendmany ({} recipients, total: {}):", recipients.len(), total_needed);
+                        println!("sendmany ({} recipients, total: {}):", recipients.len(), format_amount(total_needed));
                         for (addr, amt) in &recipients {
-                            println!("  {} → {}", amt, &addr[..std::cmp::min(16, addr.len())]);
+                            println!("  {} → {}", format_amount(*amt), &addr[..std::cmp::min(16, addr.len())]);
                         }
                         let change = total - total_needed;
-                        if change > 0.0001 {
-                            println!("  {} → you (change)", change);
+                        if change > 0 {
+                            println!("  {} → you (change)", format_amount(change));
                         }
 
-                        blockchain.add_to_mempool(tx.clone());
-                        network::publish_transaction(&mut swarm, tx);
-                        println!("Broadcasted to network.");
+                        if blockchain.add_to_mempool(tx.clone()) {
+                            blockchain.save_mempool();
+                            network::publish(&mut swarm, &network::NetworkMessage::Transaction(tx));
+                            println!("Broadcasted to network.");
+                        } else {
+                            println!("Transaction not sent.");
+                        }
                     }
 
                     "mine" => {
@@ -245,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         
                         start_mining_job(
                             &blockchain, 
-                            &public_key, 
+                            &address, 
                             mining_sender.clone(), 
                             &mut current_mining_cancellation_token
                         );
@@ -268,7 +312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             mining_batch_remaining = count - 1;
                             start_mining_job(
                                 &blockchain, 
-                                &public_key, 
+                                &address, 
                                 mining_sender.clone(), 
                                 &mut current_mining_cancellation_token
                             );
@@ -277,18 +321,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     "mine_local" => {
                         // Mine a local block with coinbase only (for testing conflicts)
-                        let index = blockchain.chain.len() as u32;
-                        let coinbase = Transaction::new_coinbase(&public_key, index);
+                        let index = blockchain.height() + 1;
+                        let coinbase = Transaction::new_coinbase(&address, index);
                         blockchain.add_block(vec![coinbase]);
-                        let block = blockchain.chain.last().unwrap();
+                        let block = blockchain.tip();
                         println!("Local Block mined (hidden from peers)! Hash: {}", block.hash);
-                        println!("Your balance: {} coins", blockchain.get_balance(&public_key));
+                        println!("Your balance: {} coins", format_amount(blockchain.get_balance(&address)));
                     }
 
                     "balance" => {
-                        let balance = blockchain.get_balance(&public_key);
-                        println!("Wallet: {}", &public_key[..16]);
-                        println!("Balance: {} coins", balance);
+                        let balance = blockchain.get_balance(&address);
+                        println!("Wallet: {}", address);
+                        println!("Balance: {} coins", format_amount(balance));
                         println!("UTXOs: {}", blockchain.utxo_set.len());
                     }
 
@@ -298,8 +342,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             println!("\n📦 UTXO Set ({} entries):", blockchain.utxo_set.len());
                             for ((txid, idx), output) in &blockchain.utxo_set {
-                                println!("  ({}, {}) → {:.4} coins → {}",
-                                    &txid[..8], idx, output.amount, &output.recipient[..16]);
+                                println!("  ({}, {}) → {} coins → {}",
+                                    &txid[..8], idx, format_amount(output.amount), &output.recipient[..16]);
                             }
                         }
                     }
@@ -318,14 +362,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     "sync" => {
                         println!("Requesting chain status from peers...");
-                        // Just send RequestChain — tick() will do the work
-                        use rand::Rng;
-                        let mut rng = rand::thread_rng();
-                        let id: u64 = rng.r#gen();
-                        let msg = network::NetworkMessage::RequestChain { request_id: id.to_string() };
-                        let json = serde_json::to_string(&msg).expect("ser");
-                        let topic = network::get_topic();
-                        let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
+                        // Ask peers for their height — tick() will do the work
+                        network::request_status(&mut swarm);
                         println!("Sync scheduler active ({})", sync_manager.status());
                     }
 
@@ -346,21 +384,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Handle swarm events (peer discovery, incoming blocks)
             event = swarm.select_next_some() => {
                 if network::handle_swarm_event(event, &mut swarm, &mut blockchain, &mut peer_tracker, &mut sync_manager) {
-                    // If a valid block/chain was received, CANCEL any active mining
+                    // The tip changed: the running job is mining on an old block. Restart it on the
+                    // new tip, since the block the user asked for (mine or mine_batch) is not mined yet
                     if let Some(token) = current_mining_cancellation_token.take() {
-                        println!("⚡ New block received! Cancelling current mining job...");
+                        println!("⚡ New block received! Restarting mining on the new tip...");
                         token.store(true, std::sync::atomic::Ordering::Relaxed);
-                        
-                        // Resuming batch mining on new tip
-                        if mining_batch_remaining > 0 {
-                            println!("🔄 Resuming batch mining on new tip...");
-                            start_mining_job(
-                                &blockchain, 
-                                &public_key, 
-                                mining_sender.clone(), 
-                                &mut current_mining_cancellation_token
-                            );
-                        }
+                        start_mining_job(
+                            &blockchain, 
+                            &address, 
+                            mining_sender.clone(), 
+                            &mut current_mining_cancellation_token
+                        );
                     }
                 }
             }
@@ -369,13 +403,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = check_interval.tick() => {
                 network::check_and_disconnect_stale_peers(&mut swarm, &mut peer_tracker);
                 // Drive the sync work-queue scheduler
-                let my_height = blockchain.chain.last().unwrap().index;
+                let my_height = blockchain.height();
                 sync_manager.tick(&mut swarm, my_height);
             }
 
-            // Periodic mempool re-broadcast
-            _ = rebroadcast_interval.tick() => {
-                network::rebroadcast_mempool(&mut swarm, &blockchain);
+            _ = status_interval.tick() => {
+                // Reconnect to a bootstrap node that restarted, or we would stay cut off from it
+                network::dial_missing(&mut swarm, &bootstrap);
+                network::request_status(&mut swarm);
             }
         }
     }
@@ -383,16 +418,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Helper function to start mining a single block
 fn start_mining_job(
     blockchain: &Blockchain, 
-    public_key: &str, 
+    address: &str, 
     mining_sender: tokio::sync::mpsc::Sender<block::Block>,
     cancellation_token_store: &mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>
 ) {
     // Prepare block data
-    let index = blockchain.chain.len() as u32;
-    let previous_hash = blockchain.chain.last().unwrap().hash.clone();
+    let index = blockchain.height() + 1;
+    let previous_hash = blockchain.tip().hash.clone();
 
     // Build transaction list: coinbase first, then mempool
-    let coinbase = Transaction::new_coinbase(public_key, index);
+    let coinbase = Transaction::new_coinbase(address, index);
     let reward = transaction::block_reward(index);
     let mut txs: Vec<Transaction> = vec![coinbase];
     let mempool_txs: Vec<Transaction> = blockchain.mempool.iter().take(2000).cloned().collect();
@@ -401,7 +436,7 @@ fn start_mining_job(
     // Get current difficulty
     let difficulty = blockchain.get_difficulty();
     println!("Mining block {} ({} txs, reward: {} coins, difficulty: {})...",
-        index, txs.len(), reward, difficulty);
+        index, txs.len(), format_amount(reward), difficulty);
 
     let txs_clone = txs.clone();
 
