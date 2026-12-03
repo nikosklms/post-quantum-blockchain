@@ -10,7 +10,7 @@ mod sync_tests;
 #[cfg(test)]
 mod debug_exploit;
 
-use transaction::Transaction;
+use transaction::{Transaction, parse_amount, format_amount};
 use blockchain::Blockchain;
 use wallet::Wallet;
 
@@ -122,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("⛏️  Block mined successfully! Hash: {}", mined_block.hash);
                 blockchain.try_add_block(mined_block.clone());
                 let balance = blockchain.get_balance(&public_key);
-                println!("Block published to network. Your balance: {} coins", balance);
+                println!("Block published to network. Your balance: {} coins", format_amount(balance));
                 network::publish_block(&mut swarm, mined_block);
 
                 // If executing a batch, start the next one immediately
@@ -152,27 +152,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
 
-                        let amount: f64 = match parts[2].parse() {
-                            Ok(a) => a,
-                            Err(_) => {
-                                println!("Invalid amount.");
+                        let amount = match parse_amount(parts[2]) {
+                            Some(a) if a > 0 => a,
+                            _ => {
+                                println!("Invalid amount (use coins, up to 8 decimals).");
                                 continue;
                             }
                         };
 
                         let (inputs, total) = blockchain.find_spendable_outputs(&public_key, amount);
                         if total < amount {
-                            println!("Insufficient balance! Have {}, need {}", total, amount);
+                            println!("Insufficient balance! Have {}, need {}", format_amount(total), format_amount(amount));
                             continue;
                         }
 
                         let tx = Transaction::new(inputs, parts[1], amount, &wallet);
 
                         let change = total - amount;
-                        if change > 0.0001 {
-                            println!("Transaction: {} → {} (change: {})", amount, parts[1], change);
+                        if change > 0 {
+                            println!("Transaction: {} → {} (change: {})", format_amount(amount), parts[1], format_amount(change));
                         } else {
-                            println!("Transaction: {} → {}", amount, parts[1]);
+                            println!("Transaction: {} → {}", format_amount(amount), parts[1]);
                         }
 
                         blockchain.add_to_mempool(tx.clone());
@@ -195,17 +195,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
 
-                        let mut recipients: Vec<(&str, f64)> = Vec::new();
-                        let mut total_needed = 0.0;
+                        let mut recipients: Vec<(&str, u64)> = Vec::new();
+                        let mut total_needed: u64 = 0;
                         let mut parse_error = false;
 
                         for (addr, amt_str) in addrs.iter().zip(amounts.iter()) {
-                            match amt_str.parse::<f64>() {
-                                Ok(amt) => {
+                            match parse_amount(amt_str).filter(|&a| a > 0) {
+                                Some(amt) if total_needed.checked_add(amt).is_some() => {
                                     recipients.push((addr, amt));
                                     total_needed += amt;
                                 }
-                                Err(_) => {
+                                _ => {
                                     println!("Invalid amount: {}", amt_str);
                                     parse_error = true;
                                     break;
@@ -216,19 +216,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let (inputs, total) = blockchain.find_spendable_outputs(&public_key, total_needed);
                         if total < total_needed {
-                            println!("Insufficient balance! Have {}, need {}", total, total_needed);
+                            println!("Insufficient balance! Have {}, need {}", format_amount(total), format_amount(total_needed));
                             continue;
                         }
 
                         let tx = Transaction::new_multi(inputs, recipients.clone(), &wallet);
 
-                        println!("sendmany ({} recipients, total: {}):", recipients.len(), total_needed);
+                        println!("sendmany ({} recipients, total: {}):", recipients.len(), format_amount(total_needed));
                         for (addr, amt) in &recipients {
-                            println!("  {} → {}", amt, &addr[..std::cmp::min(16, addr.len())]);
+                            println!("  {} → {}", format_amount(*amt), &addr[..std::cmp::min(16, addr.len())]);
                         }
                         let change = total - total_needed;
-                        if change > 0.0001 {
-                            println!("  {} → you (change)", change);
+                        if change > 0 {
+                            println!("  {} → you (change)", format_amount(change));
                         }
 
                         blockchain.add_to_mempool(tx.clone());
@@ -285,13 +285,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         blockchain.add_block(vec![coinbase]);
                         let block = blockchain.chain.last().unwrap();
                         println!("Local Block mined (hidden from peers)! Hash: {}", block.hash);
-                        println!("Your balance: {} coins", blockchain.get_balance(&public_key));
+                        println!("Your balance: {} coins", format_amount(blockchain.get_balance(&public_key)));
                     }
 
                     "balance" => {
                         let balance = blockchain.get_balance(&public_key);
                         println!("Wallet: {}", &public_key[..16]);
-                        println!("Balance: {} coins", balance);
+                        println!("Balance: {} coins", format_amount(balance));
                         println!("UTXOs: {}", blockchain.utxo_set.len());
                     }
 
@@ -301,8 +301,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             println!("\n📦 UTXO Set ({} entries):", blockchain.utxo_set.len());
                             for ((txid, idx), output) in &blockchain.utxo_set {
-                                println!("  ({}, {}) → {:.4} coins → {}",
-                                    &txid[..8], idx, output.amount, &output.recipient[..16]);
+                                println!("  ({}, {}) → {} coins → {}",
+                                    &txid[..8], idx, format_amount(output.amount), &output.recipient[..16]);
                             }
                         }
                     }
@@ -404,7 +404,7 @@ fn start_mining_job(
     // Get current difficulty
     let difficulty = blockchain.get_difficulty();
     println!("Mining block {} ({} txs, reward: {} coins, difficulty: {})...",
-        index, txs.len(), reward, difficulty);
+        index, txs.len(), format_amount(reward), difficulty);
 
     let txs_clone = txs.clone();
 

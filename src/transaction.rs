@@ -17,7 +17,7 @@ pub struct TxInput {
 /// A new coin created by a transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxOutput {
-    pub amount: f64,         // Value of this coin
+    pub amount: u64,         // Value of this coin, in units (1 coin = COIN units)
     pub recipient: String,   // Owner's public key (who can spend this)
 }
 
@@ -32,18 +32,41 @@ pub struct Transaction {
 
 // ─── Block Reward with Halving ────────────────────────────────────────────────
 
-const INITIAL_REWARD: f64 = 50.0;
+/// Smallest units per coin. Amounts are whole units so sums are exact.
+pub const COIN: u64 = 100_000_000;
+const INITIAL_REWARD: u64 = 50 * COIN;
 const HALVING_INTERVAL: u32 = 1000;  // halves every 1000 blocks (fast for testing)
 pub const MAX_OUTPUTS_PER_TX: usize = 256;
 pub const MAX_INPUTS_PER_TX: usize = 256;
 
 /// Calculate the mining reward for a given block height.
-pub fn block_reward(height: u32) -> f64 {
+pub fn block_reward(height: u32) -> u64 {
     let halvings = height / HALVING_INTERVAL;
     if halvings >= 64 {
-        return 0.0; // reward vanishes after 64 halvings
+        return 0; // reward vanishes after 64 halvings
     }
-    INITIAL_REWARD / (2_u64.pow(halvings) as f64)
+    INITIAL_REWARD >> halvings
+}
+
+/// Parse a user amount in coins ("1.5") into units. At most 8 decimals; no sign, no exponent.
+pub fn parse_amount(s: &str) -> Option<u64> {
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && frac.is_empty()) || frac.len() > 8 || !digits(whole) || !digits(frac) {
+        return None;
+    }
+    let whole: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let frac: u64 = if frac.is_empty() { 0 } else { format!("{:0<8}", frac).parse().ok()? };
+    whole.checked_mul(COIN)?.checked_add(frac)
+}
+
+/// Show units as coins, e.g. 150000000 -> "1.5".
+pub fn format_amount(units: u64) -> String {
+    let frac = units % COIN;
+    if frac == 0 {
+        return (units / COIN).to_string();
+    }
+    format!("{}.{}", units / COIN, format!("{:08}", frac).trim_end_matches('0'))
 }
 
 // ─── Transaction Implementation ──────────────────────────────────────────────
@@ -82,13 +105,13 @@ impl Transaction {
     ///
     /// Automatically creates a change output if inputs > amount.
     pub fn new(
-        utxo_inputs: Vec<(String, u32, f64)>,
+        utxo_inputs: Vec<(String, u32, u64)>,
         to: &str,
-        amount: f64,
+        amount: u64,
         wallet: &Wallet,
     ) -> Self {
         let sender_key = wallet.get_public_key();
-        let input_total: f64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
+        let input_total: u64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
 
         // Build outputs
         let mut outputs = vec![TxOutput {
@@ -97,8 +120,8 @@ impl Transaction {
         }];
 
         // Change back to sender if inputs > amount
-        let change = input_total - amount;
-        if change > 0.0001 {
+        let change = input_total.saturating_sub(amount);
+        if change > 0 {
             outputs.push(TxOutput {
                 amount: change,
                 recipient: sender_key.clone(),
@@ -143,13 +166,13 @@ impl Transaction {
     /// `recipients`: list of (recipient_pubkey, amount)
     /// `wallet`: sender's wallet (for signing)
     pub fn new_multi(
-        utxo_inputs: Vec<(String, u32, f64)>,
-        recipients: Vec<(&str, f64)>,
+        utxo_inputs: Vec<(String, u32, u64)>,
+        recipients: Vec<(&str, u64)>,
         wallet: &Wallet,
     ) -> Self {
         let sender_key = wallet.get_public_key();
-        let input_total: f64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
-        let output_total: f64 = recipients.iter().map(|(_, a)| a).sum();
+        let input_total: u64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
+        let output_total: u64 = recipients.iter().map(|(_, a)| a).sum();
 
         // Build recipient outputs
         let mut outputs: Vec<TxOutput> = recipients
@@ -161,8 +184,8 @@ impl Transaction {
             .collect();
 
         // Change back to sender
-        let change = input_total - output_total;
-        if change > 0.0001 {
+        let change = input_total.saturating_sub(output_total);
+        if change > 0 {
             outputs.push(TxOutput {
                 amount: change,
                 recipient: sender_key.clone(),
@@ -258,17 +281,18 @@ mod tests {
 
         assert!(coinbase.is_coinbase());
         assert_eq!(coinbase.outputs.len(), 1);
-        assert_eq!(coinbase.outputs[0].amount, 50.0);
+        assert_eq!(coinbase.outputs[0].amount, 50 * COIN);
         assert!(coinbase.verify_signatures());
     }
 
     #[test]
     fn test_block_reward_halving() {
-        assert_eq!(block_reward(0), 50.0);
-        assert_eq!(block_reward(999), 50.0);
-        assert_eq!(block_reward(1000), 25.0);
-        assert_eq!(block_reward(2000), 12.5);
-        assert_eq!(block_reward(3000), 6.25);
+        assert_eq!(block_reward(0), 50 * COIN);
+        assert_eq!(block_reward(999), 50 * COIN);
+        assert_eq!(block_reward(1000), 25 * COIN);
+        assert_eq!(block_reward(2000), 1_250_000_000);
+        assert_eq!(block_reward(3000), 625_000_000);
+        assert_eq!(block_reward(64_000), 0);
     }
 
     #[test]
@@ -277,14 +301,14 @@ mod tests {
         let bob = Wallet::new();
 
         // Simulate Alice having a 50-coin UTXO with txid "aaa"
-        let utxo_inputs = vec![("aaa".to_string(), 0, 50.0)];
-        let tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30.0, &alice);
+        let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
+        let tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30 * COIN, &alice);
 
         // Should have 2 outputs: 30 to Bob, 20 change to Alice
         assert_eq!(tx.outputs.len(), 2);
-        assert_eq!(tx.outputs[0].amount, 30.0);
+        assert_eq!(tx.outputs[0].amount, 30 * COIN);
         assert_eq!(tx.outputs[0].recipient, bob.get_public_key());
-        assert_eq!(tx.outputs[1].amount, 20.0);
+        assert_eq!(tx.outputs[1].amount, 20 * COIN);
         assert_eq!(tx.outputs[1].recipient, alice.get_public_key());
 
         // Signatures should verify
@@ -296,11 +320,11 @@ mod tests {
         let alice = Wallet::new();
         let bob = Wallet::new();
 
-        let utxo_inputs = vec![("aaa".to_string(), 0, 50.0)];
-        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30.0, &alice);
+        let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30 * COIN, &alice);
 
         // Tamper: change the amount after signing
-        tx.outputs[0].amount = 1000.0;
+        tx.outputs[0].amount = 1000 * COIN;
 
         // Re-compute the id (attacker would need to)
         tx.id = tx.calculate_hash();
@@ -315,8 +339,8 @@ mod tests {
         let bob = Wallet::new();
         let eve = Wallet::new();
 
-        let utxo_inputs = vec![("aaa".to_string(), 0, 50.0)];
-        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30.0, &alice);
+        let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30 * COIN, &alice);
 
         // Eve redirects the payment but keeps the signed id
         tx.outputs[0].recipient = eve.get_public_key();
@@ -331,13 +355,27 @@ mod tests {
         let bob = Wallet::new();
 
         // Eve tries to spend Alice's UTXO
-        let utxo_inputs = vec![("aaa".to_string(), 0, 50.0)];
-        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 50.0, &eve);
+        let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 50 * COIN, &eve);
 
         // Eve signs with her key, but claims Alice's pubkey
         tx.inputs[0].pub_key = alice.get_public_key();
 
         // Should fail: eve's signature doesn't match alice's pubkey
         assert!(!tx.verify_signatures());
+    }
+
+    #[test]
+    fn test_amount_parse_and_format() {
+        assert_eq!(parse_amount("1.5"), Some(150_000_000));
+        assert_eq!(parse_amount("0.1"), Some(10_000_000));
+        assert_eq!(parse_amount(".00000001"), Some(1));
+        assert_eq!(parse_amount("42"), Some(42 * COIN));
+        for bad in ["", ".", "-1", "1e3", "0.123456789", "NaN", "inf", "1.2.3", "99999999999999999999"] {
+            assert_eq!(parse_amount(bad), None, "{bad} should be rejected");
+        }
+        assert_eq!(format_amount(150_000_000), "1.5");
+        assert_eq!(format_amount(1), "0.00000001");
+        assert_eq!(format_amount(30 * COIN), "30");
     }
 }

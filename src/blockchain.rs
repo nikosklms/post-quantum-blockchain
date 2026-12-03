@@ -11,6 +11,8 @@ const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 10;
 // shortcut: blocks dropped past these limits are only fetched again by a later sync; fine for a small LAN
 const MAX_PENDING_BLOCKS: usize = 2_000;
 const MAX_BUFFER_AHEAD: u32 = 10_000;
+const MEDIAN_TIME_SPAN: usize = 11;                     // blocks in the median-time rule
+const MAX_FUTURE_DRIFT_MS: u128 = 2 * 60 * 60 * 1000;   // how far ahead of our clock a block may be
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum AddBlockResult {
@@ -86,6 +88,7 @@ impl Blockchain {
         blockchain.utxo_set = HashMap::new();
         // Rebuild UTXO set from scratch to ensure consistency
         blockchain.rebuild_utxo_set();
+        blockchain.refresh_mempool();
         Ok(blockchain)
     }
 
@@ -114,7 +117,7 @@ impl Blockchain {
     }
 
     /// Get the balance of a public key by summing all UTXOs they own.
-    pub fn get_balance(&self, pub_key: &str) -> f64 {
+    pub fn get_balance(&self, pub_key: &str) -> u64 {
         self.utxo_set
             .values()
             .filter(|output| output.recipient == pub_key)
@@ -124,9 +127,9 @@ impl Blockchain {
 
     /// Find spendable UTXOs for a given public key, up to the requested amount.
     /// Returns (Vec of (txid, output_index, amount), total accumulated).
-    pub fn find_spendable_outputs(&self, pub_key: &str, amount: f64) -> (Vec<(String, u32, f64)>, f64) {
-        let mut accumulated = 0.0;
-        let mut unspent: Vec<(String, u32, f64)> = Vec::new();
+    pub fn find_spendable_outputs(&self, pub_key: &str, amount: u64) -> (Vec<(String, u32, u64)>, u64) {
+        let mut accumulated = 0;
+        let mut unspent: Vec<(String, u32, u64)> = Vec::new();
 
         for ((txid, idx), output) in &self.utxo_set {
             if output.recipient == pub_key {
@@ -168,20 +171,21 @@ impl Blockchain {
             return false;
         }
 
-        // Sanity Check: All outputs must be positive and finite
-        for output in &tx.outputs {
-            if !output.amount.is_finite() || output.amount <= 0.0 {
-                println!("Transaction rejected: invalid output amount ({})", output.amount);
-                return false;
-            }
+        // All outputs positive; the sum must not overflow (a wrapped sum would create money)
+        if let Some(output) = tx.outputs.iter().find(|o| o.amount == 0) {
+            println!("Transaction rejected: zero output amount to {}", output.recipient.get(..16).unwrap_or(&output.recipient));
+            return false;
         }
+        let Some(output_total) = tx.outputs.iter().try_fold(0u64, |sum, o| sum.checked_add(o.amount)) else {
+            println!("Transaction rejected: output total overflows");
+            return false;
+        };
 
         // Coinbase validation
         if tx.is_coinbase() {
             let max_reward = block_reward(block_height);
-            let total_output: f64 = tx.outputs.iter().map(|o| o.amount).sum();
-            if total_output > max_reward {
-                println!("Coinbase rejected: output {} exceeds reward {}", total_output, max_reward);
+            if output_total > max_reward {
+                println!("Coinbase rejected: output {} exceeds reward {}", output_total, max_reward);
                 return false;
             }
             return true;
@@ -195,7 +199,7 @@ impl Blockchain {
         }
 
         // 2. Check all inputs exist in UTXO set and are owned by the spender
-        let mut input_total = 0.0;
+        let mut input_total: u64 = 0;
         let mut seen = HashSet::new();
         for input in &tx.inputs {
             let key = (input.txid.clone(), input.output_index);
@@ -210,7 +214,7 @@ impl Blockchain {
                         println!("Transaction rejected: input pubkey doesn't match UTXO owner");
                         return false;
                     }
-                    input_total += utxo.amount;
+                    input_total = input_total.saturating_add(utxo.amount);
                 }
                 None => {
                     println!("Transaction rejected: UTXO ({}, {}) not found", input.txid, input.output_index);
@@ -220,7 +224,6 @@ impl Blockchain {
         }
 
         // 3. Check inputs ≥ outputs (can't create money)
-        let output_total: f64 = tx.outputs.iter().map(|o| o.amount).sum();
         if output_total > input_total {
             println!("Transaction rejected: outputs ({}) exceed inputs ({})", output_total, input_total);
             return false;
@@ -243,7 +246,7 @@ impl Blockchain {
         // Apply UTXO changes
         self.apply_block(&block);
         self.chain.push(block);
-        self.remove_mined_transactions(&transactions);
+        self.refresh_mempool();
         self.save_chain();
     }
 
@@ -313,7 +316,7 @@ impl Blockchain {
         let interval = DIFFICULTY_ADJUSTMENT_INTERVAL as usize;
         let first_block = chain.iter().rev().nth(interval - 1).unwrap();
         
-        let actual_time_ms = last_block.timestamp - first_block.timestamp;
+        let actual_time_ms = last_block.timestamp.saturating_sub(first_block.timestamp);
         let actual_seconds = actual_time_ms / 1000;
         let expected_seconds = (DIFFICULTY_ADJUSTMENT_INTERVAL * TARGET_BLOCK_TIME) as u128;
         
@@ -352,10 +355,19 @@ impl Blockchain {
         hex
     }
 
-    fn remove_mined_transactions(&mut self, mined_txs: &[Transaction]) {
-        self.mempool.retain(|tx| {
-            !mined_txs.iter().any(|mined| mined.id == tx.id)
-        });
+    /// Keep only mempool transactions that are still valid on the current tip and do not
+    /// conflict with each other. Mined and double-spending ones drop out.
+    fn refresh_mempool(&mut self) {
+        let height = self.chain.len() as u32;
+        let mut spent: HashSet<UtxoKey> = HashSet::new();
+        for tx in std::mem::take(&mut self.mempool) {
+            let keys: Vec<UtxoKey> = tx.inputs.iter().map(|i| (i.txid.clone(), i.output_index)).collect();
+            if keys.iter().any(|k| spent.contains(k)) || !self.validate_transaction(&tx, height) {
+                continue;
+            }
+            spent.extend(keys);
+            self.mempool.push(tx);
+        }
     }
 
     pub fn validate_chain(&self) -> bool {
@@ -366,7 +378,7 @@ impl Blockchain {
     fn is_chain_valid(chain: &[Block]) -> bool {
         let mut utxos = HashMap::new();
         for i in 1..chain.len() {
-            if !Self::check_block(&chain[i], &chain[i - 1], &Self::difficulty_for(&chain[..i]), &utxos) {
+            if !Self::check_block(&chain[i], &chain[..i], &utxos) {
                 return false;
             }
             Self::apply_to(&mut utxos, &chain[i]);
@@ -374,9 +386,10 @@ impl Blockchain {
         true
     }
 
-    /// Every consensus rule for `block` on top of `prev`, checked against `utxos`
+    /// Every consensus rule for `block` on top of `chain`, checked against `utxos`
     /// (the unspent outputs before this block). Does not modify anything.
-    fn check_block(block: &Block, prev: &Block, difficulty: &str, utxos: &HashMap<UtxoKey, TxOutput>) -> bool {
+    fn check_block(block: &Block, chain: &[Block], utxos: &HashMap<UtxoKey, TxOutput>) -> bool {
+        let prev = chain.last().unwrap();
         if block.index != prev.index + 1 || block.previous_hash != prev.hash {
             println!("Block {} is not linked to the previous block!", block.index);
             return false;
@@ -389,7 +402,15 @@ impl Blockchain {
             println!("Block {} has invalid Merkle Root!", block.index);
             return false;
         }
-        if !block.is_valid(difficulty) {
+        // Timestamps drive difficulty: must move past the median of recent blocks, and not run ahead of real time
+        let mut recent: Vec<u128> = chain.iter().rev().take(MEDIAN_TIME_SPAN).map(|b| b.timestamp).collect();
+        recent.sort_unstable();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        if block.timestamp <= recent[recent.len() / 2] || block.timestamp > now + MAX_FUTURE_DRIFT_MS {
+            println!("Block {} has an invalid timestamp {}", block.index, block.timestamp);
+            return false;
+        }
+        if !block.is_valid(&Self::difficulty_for(chain)) {
             println!("Block {} has invalid PoW", block.index);
             return false;
         }
@@ -439,6 +460,7 @@ impl Blockchain {
         self.chain = new_chain;
         // Rebuild UTXO set from scratch after chain replacement
         self.rebuild_utxo_set();
+        self.refresh_mempool();
         self.save_chain();
         true
     }
@@ -500,14 +522,14 @@ impl Blockchain {
 
         // Direct link: block is the next in sequence
         if block.index == tip.index + 1 && block.previous_hash == tip.hash {
-            if !Self::check_block(&block, tip, &self.get_difficulty(), &self.utxo_set) {
+            if !Self::check_block(&block, &self.chain, &self.utxo_set) {
                 return AddBlockResult::Invalid;
             }
             self.apply_block(&block);
             self.chain.push(block.clone());
-            self.remove_mined_transactions(&block.transactions);
-            self.save_chain();
             self.drain_pending();
+            self.refresh_mempool();
+            self.save_chain();
             return AddBlockResult::Added;
         }
 
@@ -600,18 +622,15 @@ impl Blockchain {
     }
 
     /// Drain pending_blocks that can now link to the chain tip
+    /// The caller saves the chain afterwards.
     fn drain_pending(&mut self) {
-        let mut added = false;
         loop {
             let next_idx = self.chain.last().unwrap().index + 1;
             if let Some(block) = self.pending_blocks.remove(&next_idx) {
-                let tip = self.chain.last().unwrap();
-                if Self::check_block(&block, tip, &self.get_difficulty(), &self.utxo_set) {
+                if Self::check_block(&block, &self.chain, &self.utxo_set) {
                     println!("🔗 Linking buffered block {}", next_idx);
                     self.apply_block(&block);
-                    self.chain.push(block.clone());
-                    self.remove_mined_transactions(&block.transactions);
-                    added = true;
+                    self.chain.push(block);
                 } else {
                     println!("Buffered block {} invalid, discarding.", next_idx);
                     break;
@@ -619,10 +638,6 @@ impl Blockchain {
             } else {
                 break;
             }
-        }
-        
-        if added {
-            self.save_chain();
         }
     }
 }
@@ -641,6 +656,7 @@ impl std::fmt::Display for Blockchain {
 mod tests {
     use super::*;
     use crate::wallet::Wallet;
+    use crate::transaction::COIN;
 
     /// Helper: build a valid chain of `n` blocks on top of genesis.
     fn build_valid_chain(n: u32, filename: &str) -> Vec<Block> {
@@ -774,7 +790,7 @@ mod tests {
         let coinbase = Transaction::new_coinbase(&miner.get_public_key(), 1);
         bc.add_block(vec![coinbase]);
 
-        assert_eq!(bc.get_balance(&miner.get_public_key()), 50.0);
+        assert_eq!(bc.get_balance(&miner.get_public_key()), 50 * COIN);
         assert_eq!(bc.utxo_set.len(), 1);
 
         let _ = std::fs::remove_file(filename);
@@ -791,15 +807,15 @@ mod tests {
         // Mine a block to give Alice 50 coins
         let coinbase = Transaction::new_coinbase(&alice.get_public_key(), 1);
         bc.add_block(vec![coinbase]);
-        assert_eq!(bc.get_balance(&alice.get_public_key()), 50.0);
+        assert_eq!(bc.get_balance(&alice.get_public_key()), 50 * COIN);
 
         // Alice sends 30 to Bob
-        let (inputs, _total) = bc.find_spendable_outputs(&alice.get_public_key(), 30.0);
-        let tx = Transaction::new(inputs, &bob.get_public_key(), 30.0, &alice);
+        let (inputs, _total) = bc.find_spendable_outputs(&alice.get_public_key(), 30 * COIN);
+        let tx = Transaction::new(inputs, &bob.get_public_key(), 30 * COIN, &alice);
         bc.add_block(vec![tx]);
 
-        assert_eq!(bc.get_balance(&alice.get_public_key()), 20.0);
-        assert_eq!(bc.get_balance(&bob.get_public_key()), 30.0);
+        assert_eq!(bc.get_balance(&alice.get_public_key()), 20 * COIN);
+        assert_eq!(bc.get_balance(&bob.get_public_key()), 30 * COIN);
 
         let _ = std::fs::remove_file(filename);
     }
@@ -817,12 +833,12 @@ mod tests {
         bc.add_block(vec![coinbase]);
 
         // Alice creates a valid transaction
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50.0);
-        let tx = Transaction::new(inputs.clone(), &bob.get_public_key(), 50.0, &alice);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
+        let tx = Transaction::new(inputs.clone(), &bob.get_public_key(), 50 * COIN, &alice);
         bc.add_block(vec![tx]);
 
         // Alice tries to spend the SAME UTXO again (double spend!)
-        let tx2 = Transaction::new(inputs, &bob.get_public_key(), 50.0, &alice);
+        let tx2 = Transaction::new(inputs, &bob.get_public_key(), 50 * COIN, &alice);
         assert!(!bc.validate_transaction(&tx2, 3), "Double spend should be rejected");
 
         let _ = std::fs::remove_file(filename);
@@ -836,8 +852,8 @@ mod tests {
         let alice = Wallet::new();
 
         // Alice has 0 balance — no coinbase
-        let (inputs, total) = bc.find_spendable_outputs(&alice.get_public_key(), 100.0);
-        assert_eq!(total, 0.0);
+        let (inputs, total) = bc.find_spendable_outputs(&alice.get_public_key(), 100 * COIN);
+        assert_eq!(total, 0);
         assert!(inputs.is_empty(), "Should find no UTXOs");
 
         let _ = std::fs::remove_file(filename);
@@ -856,11 +872,11 @@ mod tests {
         bc.add_block(vec![coinbase]);
 
         // 2. Create TX1: Alice -> Bob
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50.0);
-        let tx1 = Transaction::new(inputs.clone(), &bob.get_public_key(), 50.0, &alice);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
+        let tx1 = Transaction::new(inputs.clone(), &bob.get_public_key(), 50 * COIN, &alice);
         
         // 3. Create TX2: Alice -> Charlie (USING SAME INPUTS)
-        let tx2 = Transaction::new(inputs, &charlie.get_public_key(), 50.0, &alice);
+        let tx2 = Transaction::new(inputs, &charlie.get_public_key(), 50 * COIN, &alice);
 
         // 4. Add to mempool
         assert!(bc.add_to_mempool(tx1), "First TX should be accepted");
@@ -925,7 +941,7 @@ mod tests {
     // ── Consensus Hole Tests ─────────────────────────────────────────────
 
     /// A block on top of genesis paying `amount` to `to`, optionally mined.
-    fn block_paying(bc: &Blockchain, to: &str, amount: f64, mine: bool) -> Block {
+    fn block_paying(bc: &Blockchain, to: &str, amount: u64, mine: bool) -> Block {
         let mut coinbase = Transaction::new_coinbase(to, 1);
         coinbase.outputs[0].amount = amount;
         coinbase.id = coinbase.calculate_hash();
@@ -945,16 +961,16 @@ mod tests {
         let eve = Wallet::new();
 
         // Fake hash, no mining work
-        let mut fake = block_paying(&bc, &eve.get_public_key(), 50.0, false);
+        let mut fake = block_paying(&bc, &eve.get_public_key(), 50 * COIN, false);
         fake.hash = format!("{:064x}", 1);
         assert_eq!(bc.try_add_block(fake), AddBlockResult::Invalid);
 
         // Real work, but the coinbase pays far more than the reward
-        let greedy = block_paying(&bc, &eve.get_public_key(), 1_000_000.0, true);
+        let greedy = block_paying(&bc, &eve.get_public_key(), 1_000_000 * COIN, true);
         assert_eq!(bc.try_add_block(greedy), AddBlockResult::Invalid);
 
         // Same block with an honest reward is accepted
-        let honest = block_paying(&bc, &eve.get_public_key(), 50.0, true);
+        let honest = block_paying(&bc, &eve.get_public_key(), 50 * COIN, true);
         assert_eq!(bc.try_add_block(honest), AddBlockResult::Added);
 
         let _ = std::fs::remove_file(filename);
@@ -969,9 +985,9 @@ mod tests {
         let bob = Wallet::new();
 
         bc.add_block(vec![Transaction::new_coinbase(&alice.get_public_key(), 1)]);
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50.0);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
         let doubled = vec![inputs[0].clone(), inputs[0].clone()];
-        let tx = Transaction::new(doubled, &bob.get_public_key(), 100.0, &alice);
+        let tx = Transaction::new(doubled, &bob.get_public_key(), 100 * COIN, &alice);
 
         assert!(!bc.add_to_mempool(tx), "Same coin counted twice must be rejected");
 
@@ -986,7 +1002,7 @@ mod tests {
         let eve = Wallet::new();
 
         let mut coinbase = Transaction::new_coinbase(&eve.get_public_key(), 1);
-        coinbase.outputs[0].amount = 1e9;
+        coinbase.outputs[0].amount = 1_000_000_000 * COIN;
         coinbase.id = coinbase.calculate_hash();
 
         assert!(!bc.add_to_mempool(coinbase));
@@ -1003,6 +1019,47 @@ mod tests {
 
         assert!(result.is_err(), "Loading a corrupt chain must stop, not start over");
         assert_eq!(std::fs::read(filename).unwrap(), b"{\"chain\": [");
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_mempool_drops_tx_spent_by_other_block() {
+        let filename = "test_chain_mempool_refresh.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let alice = Wallet::new();
+        let bob = Wallet::new();
+        let charlie = Wallet::new();
+
+        bc.add_block(vec![Transaction::new_coinbase(&alice.get_public_key(), 1)]);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
+
+        // X waits in our mempool; another block spends the same coin with Y
+        let x = Transaction::new(inputs.clone(), &bob.get_public_key(), 50 * COIN, &alice);
+        let y = Transaction::new(inputs, &charlie.get_public_key(), 50 * COIN, &alice);
+        assert!(bc.add_to_mempool(x));
+        bc.add_block(vec![y]);
+
+        assert!(bc.mempool.is_empty(), "X now double-spends and must leave the mempool");
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_bad_timestamps_rejected() {
+        let filename = "test_chain_timestamps.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let tip = bc.chain.last().unwrap().hash.clone();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+
+        for timestamp in [0, now + 3 * 60 * 60 * 1000] {
+            let mut block = Block::new(1, vec![], tip.clone(), bc.get_difficulty());
+            block.timestamp = timestamp;
+            block.mine_block(&std::sync::atomic::AtomicBool::new(false));
+            assert_eq!(bc.try_add_block(block), AddBlockResult::Invalid, "timestamp {timestamp} should be rejected");
+        }
+
         let _ = std::fs::remove_file(filename);
     }
 }

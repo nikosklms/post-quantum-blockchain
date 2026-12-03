@@ -271,6 +271,8 @@ pub fn create_swarm() -> Result<Swarm<BlockchainBehaviour>, Box<dyn std::error::
 
             let gossipsub_config = gossipsub::ConfigBuilder::default()
                 .heartbeat_interval(Duration::from_secs(1))
+                // Default is 64 KB; a block of ~20 transactions (Falcon keys and signatures) is larger
+                .max_transmit_size(crate::block::MAX_BLOCK_SIZE + 64 * 1024)
                 .validation_mode(gossipsub::ValidationMode::Strict)
                 .message_id_fn(message_id_fn)
                 .build()
