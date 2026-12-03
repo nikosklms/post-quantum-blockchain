@@ -364,19 +364,6 @@ pub fn publish_mempool_txs(swarm: &mut Swarm<BlockchainBehaviour>, transactions:
     let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
 }
 
-/// Re-broadcast all mempool transactions (ensures late-joining nodes get them)
-pub fn rebroadcast_mempool(swarm: &mut Swarm<BlockchainBehaviour>, blockchain: &Blockchain) {
-    if blockchain.mempool.is_empty() { return; }
-    let count = blockchain.mempool.len();
-    for tx in &blockchain.mempool {
-        let msg = NetworkMessage::Transaction(tx.clone());
-        let json = serde_json::to_string(&msg).expect("ser");
-        let topic = get_topic();
-        let _ = swarm.behaviour_mut().gossipsub.publish(topic, json.as_bytes());
-    }
-    println!("📡 Re-broadcast {} mempool transactions", count);
-}
-
 // ─── Event Handling ───────────────────────────────────────────────────────────
 
 pub fn handle_swarm_event(

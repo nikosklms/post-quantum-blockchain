@@ -30,16 +30,25 @@ pub enum AddBlockResult {
 /// and which output index within that transaction.
 pub type UtxoKey = (String, u32);
 
-#[derive(Serialize, Deserialize)]
 pub struct Blockchain {
     pub chain: Vec<Block>,
     pub mempool: Vec<Transaction>,
-    #[serde(skip)]
     pub pending_blocks: HashMap<u32, Block>,
-    #[serde(skip)]
     pub utxo_set: HashMap<UtxoKey, TxOutput>,
-    #[serde(skip)]
     pub file_path: String,
+    /// How many blocks the chain file holds; 0 forces a full rewrite (new file or reorg)
+    saved_len: usize,
+}
+
+/// Write a file through a temp file + rename, so a crash never leaves it half-written.
+fn write_atomic(path: &str, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = format!("{}.tmp", path);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    write(&mut w)?;
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 impl Blockchain {
@@ -60,6 +69,7 @@ impl Blockchain {
             pending_blocks: HashMap::new(),
             utxo_set: HashMap::new(),
             file_path: file_path.to_string(),
+            saved_len: 0,
         };
 
         let genesis = Block::genesis();
@@ -69,26 +79,81 @@ impl Blockchain {
         blockchain
     }
 
-    /// Write to a temp file, then rename over the old one, so a crash never leaves a half-written chain.
-    pub fn save_chain(&self) {
+    /// The chain file holds one JSON block per line. New blocks are appended, so saving costs
+    /// only the new blocks; after a reorg the whole file is rewritten atomically.
+    /// The mempool goes to `<file>.mempool` (absent when empty).
+    pub fn save_chain(&mut self) {
         use std::io::Write;
-        let tmp = format!("{}.tmp", self.file_path);
-        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("Could not create chain file"));
-        serde_json::to_writer(&mut w, &self).expect("Could not save chain");
-        w.flush().expect("Could not save chain");
-        w.get_ref().sync_all().expect("Could not save chain");
-        std::fs::rename(&tmp, &self.file_path).expect("Could not save chain");
+        let write_blocks = |w: &mut dyn Write, blocks: &[Block]| -> std::io::Result<()> {
+            for block in blocks {
+                serde_json::to_writer(&mut *w, block)?;
+                writeln!(w)?;
+            }
+            Ok(())
+        };
+        let result = if self.saved_len == 0 {
+            write_atomic(&self.file_path, |w| write_blocks(w, &self.chain))
+        } else {
+            std::fs::OpenOptions::new().append(true).open(&self.file_path).and_then(|f| {
+                let mut w = std::io::BufWriter::new(f);
+                write_blocks(&mut w, &self.chain[self.saved_len..])?;
+                w.flush()?;
+                w.get_ref().sync_all()
+            })
+        };
+        result.expect("Could not save chain");
+        self.saved_len = self.chain.len();
+
+        let mempool_path = format!("{}.mempool", self.file_path);
+        if self.mempool.is_empty() {
+            let _ = std::fs::remove_file(&mempool_path);
+        } else {
+            write_atomic(&mempool_path, |w| Ok(serde_json::to_writer(w, &self.mempool)?))
+                .expect("Could not save mempool");
+        }
     }
 
     pub fn load_chain(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let file = std::fs::File::open(path)?;
-        let mut blockchain: Blockchain = serde_json::from_reader(file)?;
-        blockchain.file_path = path.to_string();
-        blockchain.pending_blocks = HashMap::new();
-        blockchain.utxo_set = HashMap::new();
+        let text = std::fs::read_to_string(path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let mut chain = Vec::with_capacity(lines.len());
+        let mut torn = false;
+        for (i, line) in lines.iter().enumerate() {
+            match serde_json::from_str::<Block>(line) {
+                Ok(block) => chain.push(block),
+                // A crash mid-append can cut off the last line: drop that block, peers resend it
+                Err(_) if i > 0 && i + 1 == lines.len() => torn = true,
+                Err(e) => return Err(format!("line {}: {}", i + 1, e).into()),
+            }
+        }
+        if chain.is_empty() {
+            return Err("chain file is empty".into());
+        }
+
+        // The mempool is only a cache of pending transactions; a bad file is not fatal
+        let mempool = match std::fs::read_to_string(format!("{}.mempool", path)) {
+            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
+                println!("⚠️  Ignoring unreadable mempool file: {}", e);
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+
+        let mut blockchain = Blockchain {
+            saved_len: if torn { 0 } else { chain.len() },
+            chain,
+            mempool,
+            pending_blocks: HashMap::new(),
+            utxo_set: HashMap::new(),
+            file_path: path.to_string(),
+        };
         // Rebuild UTXO set from scratch to ensure consistency
         blockchain.rebuild_utxo_set();
         blockchain.refresh_mempool();
+        if torn {
+            println!("⚠️  Dropped a half-written last block from {}", path);
+            blockchain.save_chain();
+        }
         Ok(blockchain)
     }
 
@@ -461,6 +526,7 @@ impl Blockchain {
         // Rebuild UTXO set from scratch after chain replacement
         self.rebuild_utxo_set();
         self.refresh_mempool();
+        self.saved_len = 0; // earlier blocks changed: rewrite the file
         self.save_chain();
         true
     }
@@ -1061,5 +1127,68 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_chain_file_appends_and_survives_torn_write() {
+        let filename = "test_chain_append.json";
+        let _ = std::fs::remove_file(filename);
+        let lines = || std::fs::read_to_string(filename).unwrap().lines().count();
+
+        let mut bc = Blockchain::new(filename);
+        bc.add_block(vec![]);
+        bc.add_block(vec![]);
+        assert_eq!(lines(), 3, "one line per block, appended");
+        let tip = bc.chain.last().unwrap().hash.clone();
+
+        // Simulate a crash halfway through appending block 3
+        let mut f = std::fs::OpenOptions::new().append(true).open(filename).unwrap();
+        std::io::Write::write_all(&mut f, b"{\"index\":3,\"times").unwrap();
+
+        let mut reloaded = Blockchain::new(filename);
+        assert_eq!(reloaded.chain.len(), 3);
+        assert_eq!(reloaded.chain.last().unwrap().hash, tip);
+        assert_eq!(lines(), 3, "torn line removed from the file");
+
+        reloaded.add_block(vec![]);
+        assert_eq!(Blockchain::new(filename).chain.len(), 4);
+
+        let _ = std::fs::remove_file(filename);
+    }
+
+    #[test]
+    fn test_reorg_to_longer_chain_with_bad_block_rejected() {
+        let file_a = "test_chain_badreorg_a.json";
+        let file_b = "test_chain_badreorg_b.json";
+        let _ = std::fs::remove_file(file_a);
+        let _ = std::fs::remove_file(file_b);
+        let common = build_valid_chain(2, "test_chain_badreorg_common.json");
+
+        let mut chain_a = Blockchain::new(file_a);
+        for b in &common { chain_a.try_add_block(b.clone()); }
+        chain_a.add_block(vec![]);
+        let tip_a = chain_a.chain.last().unwrap().hash.clone();
+
+        // Longer fork whose first block pays its miner far more than the reward
+        // (add_block mines locally without checking, so it can build this)
+        let eve = Wallet::new();
+        let mut greedy = Transaction::new_coinbase(&eve.get_public_key(), 3);
+        greedy.outputs[0].amount = 1_000_000 * COIN;
+        greedy.id = greedy.calculate_hash();
+        let mut chain_b = Blockchain::new(file_b);
+        for b in &common { chain_b.try_add_block(b.clone()); }
+        chain_b.add_block(vec![greedy]);
+        chain_b.add_block(vec![]);
+        chain_b.add_block(vec![]);
+        let fork: Vec<Block> = chain_b.chain.iter().skip(3).cloned().collect();
+
+        chain_a.try_add_block_batch(fork);
+
+        assert_eq!(chain_a.chain.last().unwrap().hash, tip_a, "Must keep the honest chain");
+        assert_eq!(chain_a.get_balance(&eve.get_public_key()), 0);
+
+        let _ = std::fs::remove_file(file_a);
+        let _ = std::fs::remove_file(file_b);
+        let _ = std::fs::remove_file("test_chain_badreorg_common.json");
     }
 }

@@ -99,65 +99,9 @@ impl Transaction {
     /// Create a regular transaction that spends existing UTXOs.
     ///
     /// `utxo_inputs`: the UTXOs being spent  — Vec<(txid, output_index, amount)>
-    /// `to`: recipient public key
-    /// `amount`: how much to send
-    /// `wallet`: sender's wallet (for signing)
-    ///
     /// Automatically creates a change output if inputs > amount.
-    pub fn new(
-        utxo_inputs: Vec<(String, u32, u64)>,
-        to: &str,
-        amount: u64,
-        wallet: &Wallet,
-    ) -> Self {
-        let sender_key = wallet.get_public_key();
-        let input_total: u64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
-
-        // Build outputs
-        let mut outputs = vec![TxOutput {
-            amount,
-            recipient: to.to_string(),
-        }];
-
-        // Change back to sender if inputs > amount
-        let change = input_total.saturating_sub(amount);
-        if change > 0 {
-            outputs.push(TxOutput {
-                amount: change,
-                recipient: sender_key.clone(),
-            });
-        }
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis();
-
-        // Build inputs (unsigned first, then sign)
-        let inputs: Vec<TxInput> = utxo_inputs
-            .iter()
-            .map(|(txid, idx, _)| TxInput {
-                txid: txid.clone(),
-                output_index: *idx,
-                signature: String::new(), // placeholder
-                pub_key: sender_key.clone(),
-            })
-            .collect();
-
-        let mut tx = Transaction {
-            id: String::new(),
-            inputs,
-            outputs,
-            timestamp,
-        };
-        tx.id = tx.calculate_hash();
-
-        // Sign each input
-        for i in 0..tx.inputs.len() {
-            tx.inputs[i].signature = wallet.sign(tx.id.as_bytes());
-        }
-
-        tx
+    pub fn new(utxo_inputs: Vec<(String, u32, u64)>, to: &str, amount: u64, wallet: &Wallet) -> Self {
+        Self::new_multi(utxo_inputs, vec![(to, amount)], wallet)
     }
 
     /// Create a transaction with multiple recipients (like Bitcoin's sendmany).

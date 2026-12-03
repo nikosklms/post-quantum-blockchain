@@ -80,9 +80,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check for stale peers every 1 second
     let mut check_interval = interval(Duration::from_secs(1));
 
-    // Re-broadcast mempool transactions every 30 seconds
-    let mut rebroadcast_interval = interval(Duration::from_secs(30));
-
     // Subscribe to the blocks topic
     let topic = network::get_topic();
     swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
@@ -374,11 +371,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Drive the sync work-queue scheduler
                 let my_height = blockchain.chain.last().unwrap().index;
                 sync_manager.tick(&mut swarm, my_height);
-            }
-
-            // Periodic mempool re-broadcast
-            _ = rebroadcast_interval.tick() => {
-                network::rebroadcast_mempool(&mut swarm, &blockchain);
             }
         }
     }
