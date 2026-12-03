@@ -22,7 +22,7 @@ pub struct Witness {
 }
 
 /// A new coin created by a transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TxOutput {
     pub amount: u64,         // Value of this coin, in units (1 coin = COIN units)
     pub recipient: String,   // Owner's address (hash of their public key, see Wallet::address_of)

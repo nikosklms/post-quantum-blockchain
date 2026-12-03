@@ -139,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(mined_block) = mining_receiver.recv() => {
                 // A job cancelled just as it finished can still deliver a block for an old tip; the
                 // job that replaced it is still running, so leave its token and the batch count alone
-                if mined_block.previous_hash != blockchain.chain.last().unwrap().hash {
+                if mined_block.previous_hash != blockchain.tip().hash {
                     println!("Discarding mined block {}: the chain moved on", mined_block.index);
                     continue;
                 }
@@ -324,10 +324,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     "mine_local" => {
                         // Mine a local block with coinbase only (for testing conflicts)
-                        let index = blockchain.chain.len() as u32;
+                        let index = blockchain.height() + 1;
                         let coinbase = Transaction::new_coinbase(&address, index);
                         blockchain.add_block(vec![coinbase]);
-                        let block = blockchain.chain.last().unwrap();
+                        let block = blockchain.tip();
                         println!("Local Block mined (hidden from peers)! Hash: {}", block.hash);
                         println!("Your balance: {} coins", format_amount(blockchain.get_balance(&address)));
                     }
@@ -406,7 +406,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = check_interval.tick() => {
                 network::check_and_disconnect_stale_peers(&mut swarm, &mut peer_tracker);
                 // Drive the sync work-queue scheduler
-                let my_height = blockchain.chain.last().unwrap().index;
+                let my_height = blockchain.height();
                 sync_manager.tick(&mut swarm, my_height);
             }
 
@@ -426,8 +426,8 @@ fn start_mining_job(
     cancellation_token_store: &mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>
 ) {
     // Prepare block data
-    let index = blockchain.chain.len() as u32;
-    let previous_hash = blockchain.chain.last().unwrap().hash.clone();
+    let index = blockchain.height() + 1;
+    let previous_hash = blockchain.tip().hash.clone();
 
     // Build transaction list: coinbase first, then mempool
     let coinbase = Transaction::new_coinbase(address, index);

@@ -7,6 +7,7 @@ A quantum-resistant PoW blockchain implementation in Rust, featuring:
 - **P2P Networking**: `libp2p` with mDNS on the local network and a Kademlia DHT over the internet.
 - **Fork Resolution**: Robust chain reorganization to resolve forks and maintain consensus.
 - **UTXO Model**: Unspent Transaction Output model for tracking balances.
+- **Disk-backed chain**: full blocks stay in the chain file; memory holds a small header per block (about 34 MB for 100,000 blocks), and reorgs up to 1,000 blocks deep are undone in memory.
 
 This is a complete **Full Node** implementation featuring **Quantum Resistance** by replacing standard ECDSA with **ML-DSA-65** signatures. It protects against future quantum computer attacks while providing a fully functional P2P node with wallet, mempool, and blockchain management.
 

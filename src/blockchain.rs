@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, Read, Seek, Write};
 use num_bigint::BigUint;
 use num_traits::Num;
 
@@ -14,6 +15,8 @@ const MAX_PENDING_BLOCKS: usize = 2_000;
 const MAX_BUFFER_AHEAD: u32 = 10_000;
 const MEDIAN_TIME_SPAN: usize = 11;                     // blocks in the median-time rule
 const MAX_FUTURE_DRIFT_MS: u128 = 2 * 60 * 60 * 1000;   // how far ahead of our clock a block may be
+// Reorgs up to this deep are undone in memory; deeper ones replay the chain from disk
+const MAX_UNDO_BLOCKS: usize = 1_000;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum AddBlockResult {
@@ -31,19 +34,52 @@ pub enum AddBlockResult {
 /// and which output index within that transaction.
 pub type UtxoKey = (String, u32);
 
+/// What the node keeps in memory per block. The full block stays in the chain file.
+#[derive(Debug, Clone)]
+pub struct Header {
+    pub index: u32,
+    pub hash: String,
+    pub timestamp: u128,
+    pub difficulty: String,
+    offset: u64, // where the block's line starts in the chain file
+    len: u32,    // the line's length without the newline
+}
+
+impl Header {
+    fn new(block: &Block, offset: u64, len: usize) -> Self {
+        Header {
+            index: block.index,
+            hash: block.hash.clone(),
+            timestamp: block.timestamp,
+            difficulty: block.difficulty.clone(),
+            offset,
+            len: len as u32,
+        }
+    }
+}
+
+/// The outputs a block spent, per transaction, so a reorg can put them back.
+type Undo = Vec<Vec<(UtxoKey, TxOutput)>>;
+
+fn push_undo(undo: &mut VecDeque<Undo>, block_undo: Undo) {
+    undo.push_back(block_undo);
+    if undo.len() > MAX_UNDO_BLOCKS {
+        undo.pop_front();
+    }
+}
+
 pub struct Blockchain {
-    pub chain: Vec<Block>,
+    headers: Vec<Header>,
     pub mempool: Vec<Transaction>,
     pub pending_blocks: HashMap<u32, Block>,
     pub utxo_set: HashMap<UtxoKey, TxOutput>,
+    /// Undo data of the last MAX_UNDO_BLOCKS blocks, newest at the back
+    undo: VecDeque<Undo>,
     pub file_path: String,
-    /// How many blocks the chain file holds; 0 forces a full rewrite (new file or reorg)
-    saved_len: usize,
 }
 
 /// Write a file through a temp file + rename, so a crash never leaves it half-written.
 fn write_atomic(path: &str, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>) -> std::io::Result<()> {
-    use std::io::Write;
     let tmp = format!("{}.tmp", path);
     let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     write(&mut w)?;
@@ -59,55 +95,78 @@ impl Blockchain {
             let loaded = Self::load_chain(file_path).unwrap_or_else(|e| {
                 panic!("Cannot load chain from {}: {}. Fix or move the file; refusing to overwrite it.", file_path, e)
             });
-            println!("📂 Blockchain loaded from {} (Height: {})", file_path, loaded.chain.len() - 1);
+            println!("📂 Blockchain loaded from {} (Height: {})", file_path, loaded.height());
             return loaded;
         }
 
         println!("⚠️  No blockchain found at {}. Creating Genesis...", file_path);
+        std::fs::File::create(file_path).expect("Could not create chain file");
         let mut blockchain = Blockchain {
-            chain: Vec::new(),
+            headers: Vec::new(),
             mempool: Vec::new(),
             pending_blocks: HashMap::new(),
             utxo_set: HashMap::new(),
+            undo: VecDeque::new(),
             file_path: file_path.to_string(),
-            saved_len: 0,
         };
-
-        let genesis = Block::genesis();
-        blockchain.chain.push(genesis);
-        // Save genesis immediately
-        blockchain.save_chain();
+        blockchain.connect(&Block::genesis());
         blockchain
     }
 
-    /// The chain file holds one JSON block per line. New blocks are appended, so saving costs
-    /// only the new blocks; after a reorg the whole file is rewritten atomically.
-    /// The mempool goes to `<file>.mempool` (absent when empty).
-    pub fn save_chain(&mut self) {
-        use std::io::Write;
-        let write_blocks = |w: &mut dyn Write, blocks: &[Block]| -> std::io::Result<()> {
-            for block in blocks {
-                serde_json::to_writer(&mut *w, block)?;
-                writeln!(w)?;
-            }
-            Ok(())
-        };
-        let result = if self.saved_len == 0 {
-            write_atomic(&self.file_path, |w| write_blocks(w, &self.chain))
-        } else {
-            std::fs::OpenOptions::new().append(true).open(&self.file_path).and_then(|f| {
-                let mut w = std::io::BufWriter::new(f);
-                write_blocks(&mut w, &self.chain[self.saved_len..])?;
-                w.flush()?;
-                w.get_ref().sync_all()
-            })
-        };
-        result.expect("Could not save chain");
-        self.saved_len = self.chain.len();
-        self.save_mempool();
+    // ─── Chain storage ────────────────────────────────────────────────────
+    // The chain file holds one JSON block per line, only ever appended to (or cut back in a
+    // reorg). Memory holds a Header per block; full blocks are read from the file when needed.
+
+    pub fn height(&self) -> u32 {
+        self.headers.len() as u32 - 1
     }
 
-    /// Write the mempool to `<file>.mempool` (removed when empty). Called with every chain save,
+    pub fn tip(&self) -> &Header {
+        self.headers.last().unwrap()
+    }
+
+    /// Read block `index` of the main chain from the chain file.
+    pub fn block(&self, index: u32) -> Option<Block> {
+        let h = self.headers.get(index as usize)?;
+        let mut f = std::fs::File::open(&self.file_path).expect("Could not read chain file");
+        f.seek(std::io::SeekFrom::Start(h.offset)).expect("Could not read chain file");
+        let mut buf = vec![0; h.len as usize];
+        f.read_exact(&mut buf).expect("Could not read chain file");
+        Some(serde_json::from_slice(&buf).expect("Chain file changed while running"))
+    }
+
+    /// Headers of the last blocks: all that the timestamp and difficulty rules look at.
+    fn recent(&self) -> &[Header] {
+        &self.headers[self.headers.len().saturating_sub(MEDIAN_TIME_SPAN)..]
+    }
+
+    /// Append a block to the chain file and the header list. Does not check it.
+    fn append_block(&mut self, block: &Block) {
+        let offset = self.headers.last().map_or(0, |h| h.offset + h.len as u64 + 1);
+        let mut line = serde_json::to_string(block).expect("Could not serialize block");
+        let len = line.len();
+        line.push('\n');
+        let mut f = std::fs::OpenOptions::new().append(true).open(&self.file_path).expect("Could not save chain");
+        f.write_all(line.as_bytes()).and_then(|_| f.sync_all()).expect("Could not save chain");
+        self.headers.push(Header::new(block, offset, len));
+    }
+
+    /// Drop every block above `height` from the chain file and the header list.
+    fn truncate_after(&mut self, height: u32) {
+        if let Some(first_dropped) = self.headers.get(height as usize + 1) {
+            let f = std::fs::OpenOptions::new().write(true).open(&self.file_path).expect("Could not save chain");
+            f.set_len(first_dropped.offset).and_then(|_| f.sync_all()).expect("Could not save chain");
+            self.headers.truncate(height as usize + 1);
+        }
+    }
+
+    /// Put a checked block on top of the chain: UTXO set, undo data, chain file.
+    fn connect(&mut self, block: &Block) {
+        push_undo(&mut self.undo, Self::apply_to(&mut self.utxo_set, block));
+        self.append_block(block);
+    }
+
+    /// Write the mempool to `<file>.mempool` (removed when empty). Called after every chain change,
     /// and after our own payments so they survive a restart before the next block.
     pub fn save_mempool(&self) {
         let mempool_path = format!("{}.mempool", self.file_path);
@@ -119,70 +178,94 @@ impl Blockchain {
         }
     }
 
+    /// Read the chain file line by line, rebuilding headers and the UTXO set; blocks are not kept.
     pub fn load_chain(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let text = std::fs::read_to_string(path)?;
-        let lines: Vec<&str> = text.lines().collect();
-        let mut chain = Vec::with_capacity(lines.len());
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut blockchain = Blockchain {
+            headers: Vec::new(),
+            mempool: Vec::new(),
+            pending_blocks: HashMap::new(),
+            utxo_set: HashMap::new(),
+            undo: VecDeque::new(),
+            file_path: path.to_string(),
+        };
+        let mut line = String::new();
+        let mut offset = 0u64;
         let mut torn = false;
-        for (i, line) in lines.iter().enumerate() {
-            match serde_json::from_str::<Block>(line) {
-                Ok(block) => chain.push(block),
-                // A crash mid-append can cut off the last line: drop that block, peers resend it
-                Err(_) if i > 0 && i + 1 == lines.len() => torn = true,
-                Err(e) => return Err(format!("line {}: {}", i + 1, e).into()),
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
             }
+            // A crash mid-append can cut off the last line: drop that block, peers resend it
+            let Some(json) = line.strip_suffix('\n') else {
+                torn = true;
+                break;
+            };
+            match serde_json::from_str::<Block>(json) {
+                Ok(block) => {
+                    push_undo(&mut blockchain.undo, Self::apply_to(&mut blockchain.utxo_set, &block));
+                    blockchain.headers.push(Header::new(&block, offset, json.len()));
+                }
+                Err(_) if !blockchain.headers.is_empty() && reader.fill_buf()?.is_empty() => {
+                    torn = true;
+                    break;
+                }
+                Err(e) => return Err(format!("line {}: {}", blockchain.headers.len() + 1, e).into()),
+            }
+            offset += n as u64;
         }
-        if chain.is_empty() {
+        if blockchain.headers.is_empty() {
             return Err("chain file is empty".into());
+        }
+        if torn {
+            println!("⚠️  Dropped a half-written last block from {}", path);
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.set_len(offset)?;
+            f.sync_all()?;
         }
 
         // The mempool is only a cache of pending transactions; a bad file is not fatal
-        let mempool = match std::fs::read_to_string(format!("{}.mempool", path)) {
+        blockchain.mempool = match std::fs::read_to_string(format!("{}.mempool", path)) {
             Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
                 println!("⚠️  Ignoring unreadable mempool file: {}", e);
                 Vec::new()
             }),
             Err(_) => Vec::new(),
         };
-
-        let mut blockchain = Blockchain {
-            saved_len: if torn { 0 } else { chain.len() },
-            chain,
-            mempool,
-            pending_blocks: HashMap::new(),
-            utxo_set: HashMap::new(),
-            file_path: path.to_string(),
-        };
-        // Rebuild UTXO set from scratch to ensure consistency
-        blockchain.rebuild_utxo_set();
         blockchain.refresh_mempool();
-        if torn {
-            println!("⚠️  Dropped a half-written last block from {}", path);
-            blockchain.save_chain();
-        }
         Ok(blockchain)
     }
 
     // ─── UTXO Methods ─────────────────────────────────────────────────────
 
-    /// Apply a block's transactions to the UTXO set.
-    /// For each transaction: remove spent outputs, add new outputs.
-    pub fn apply_block(&mut self, block: &Block) {
-        Self::apply_to(&mut self.utxo_set, block);
+    /// Apply a block's transactions to the UTXO set: remove spent outputs, add new ones.
+    /// Returns what each transaction spent, to undo the block later.
+    fn apply_to(utxo_set: &mut HashMap<UtxoKey, TxOutput>, block: &Block) -> Undo {
+        block.transactions.iter().map(|tx| {
+            // Coinbase has no inputs
+            let spent = tx.inputs.iter()
+                .filter_map(|input| {
+                    let key = (input.txid.clone(), input.output_index);
+                    utxo_set.remove(&key).map(|output| (key, output))
+                })
+                .collect();
+            for (i, output) in tx.outputs.iter().enumerate() {
+                utxo_set.insert((tx.id.clone(), i as u32), output.clone());
+            }
+            spent
+        }).collect()
     }
 
-    fn apply_to(utxo_set: &mut HashMap<UtxoKey, TxOutput>, block: &Block) {
-        for tx in &block.transactions {
-            // Remove spent UTXOs (skip for coinbase — no inputs)
-            for input in &tx.inputs {
-                utxo_set.remove(&(input.txid.clone(), input.output_index));
+    /// Reverse `apply_to`: transactions last to first, so outputs spent within the block come back right.
+    fn disconnect(utxo_set: &mut HashMap<UtxoKey, TxOutput>, block: &Block, undo: &Undo) {
+        for (tx, spent) in block.transactions.iter().zip(undo).rev() {
+            for i in 0..tx.outputs.len() {
+                utxo_set.remove(&(tx.id.clone(), i as u32));
             }
-            // Add new UTXOs
-            for (i, output) in tx.outputs.iter().enumerate() {
-                utxo_set.insert(
-                    (tx.id.clone(), i as u32),
-                    output.clone(),
-                );
+            for (key, output) in spent.iter().rev() {
+                utxo_set.insert(key.clone(), output.clone());
             }
         }
     }
@@ -323,19 +406,17 @@ impl Blockchain {
     // ─── Block Operations ─────────────────────────────────────────────────
 
     pub fn add_block(&mut self, transactions: Vec<Transaction>) {
-        let index = self.chain.len() as u32;
-        let previous_hash = self.chain.last().unwrap().hash.clone();
+        let index = self.height() + 1;
+        let previous_hash = self.tip().hash.clone();
         let difficulty = self.get_difficulty();
 
         println!("Mining Block {} with difficulty {}...", index, difficulty);
         let mut block = Block::new(index, transactions.clone(), previous_hash, difficulty);
         let stop_signal = std::sync::atomic::AtomicBool::new(false);
         block.mine_block(&stop_signal);
-        // Apply UTXO changes
-        self.apply_block(&block);
-        self.chain.push(block);
+        self.connect(&block);
         self.refresh_mempool();
-        self.save_chain();
+        self.save_mempool();
     }
 
     pub fn add_to_mempool(&mut self, transaction: Transaction) -> bool {
@@ -346,7 +427,7 @@ impl Blockchain {
         }
 
         // Signatures, inputs and amounts
-        if !self.validate_transaction(&transaction, self.chain.len() as u32) {
+        if !self.validate_transaction(&transaction, self.height() + 1) {
             return false;
         }
 
@@ -382,27 +463,28 @@ impl Blockchain {
     }
 
     pub fn get_difficulty(&self) -> String {
-        Self::difficulty_for(&self.chain)
+        Self::difficulty_for(self.recent())
     }
 
-    /// Target the next block on top of `chain` must meet.
-    fn difficulty_for(chain: &[Block]) -> String {
-        let last_block = chain.last().unwrap();
+    /// Target the next block must meet, from the headers of the last blocks below it.
+    fn difficulty_for(recent: &[Header]) -> String {
+        let last_block = recent.last().unwrap();
+        let chain_len = last_block.index as usize + 1;
         
         // Initial target (match genesis)
         let initial_target = "0000ffff00000000000000000000000000000000000000000000000000000000".to_string();
 
-        if chain.len() < DIFFICULTY_ADJUSTMENT_INTERVAL as usize {
+        if chain_len < DIFFICULTY_ADJUSTMENT_INTERVAL as usize {
              return initial_target;
         }
         
-        if chain.len() % DIFFICULTY_ADJUSTMENT_INTERVAL as usize != 0 {
+        if chain_len % DIFFICULTY_ADJUSTMENT_INTERVAL as usize != 0 {
             return last_block.difficulty.clone();
         }
 
         // Retargeting
         let interval = DIFFICULTY_ADJUSTMENT_INTERVAL as usize;
-        let first_block = chain.iter().rev().nth(interval - 1).unwrap();
+        let first_block = recent.iter().rev().nth(interval - 1).unwrap();
         
         let actual_time_ms = last_block.timestamp.saturating_sub(first_block.timestamp);
         let actual_seconds = actual_time_ms / 1000;
@@ -446,7 +528,7 @@ impl Blockchain {
     /// Keep only mempool transactions that are still valid on the current tip and do not
     /// conflict with each other. Mined and double-spending ones drop out.
     fn refresh_mempool(&mut self) {
-        let height = self.chain.len() as u32;
+        let height = self.height() + 1;
         let mut spent: HashSet<UtxoKey> = HashSet::new();
         for tx in std::mem::take(&mut self.mempool) {
             let keys: Vec<UtxoKey> = tx.inputs.iter().map(|i| (i.txid.clone(), i.output_index)).collect();
@@ -458,26 +540,25 @@ impl Blockchain {
         }
     }
 
+    /// Replay the whole chain from genesis under the full block rules, reading blocks from disk.
     pub fn validate_chain(&self) -> bool {
-        Self::is_chain_valid(&self.chain)
-    }
-
-    /// Replay the whole chain from genesis under the full block rules.
-    fn is_chain_valid(chain: &[Block]) -> bool {
         let mut utxos = HashMap::new();
-        for i in 1..chain.len() {
-            if !Self::check_block(&chain[i], &chain[..i], &utxos) {
+        for i in 1..=self.height() {
+            let block = self.block(i).unwrap();
+            let window = &self.headers[(i as usize).saturating_sub(MEDIAN_TIME_SPAN)..i as usize];
+            if !Self::check_block(&block, window, &utxos) {
                 return false;
             }
-            Self::apply_to(&mut utxos, &chain[i]);
+            Self::apply_to(&mut utxos, &block);
         }
         true
     }
 
-    /// Every consensus rule for `block` on top of `chain`, checked against `utxos`
-    /// (the unspent outputs before this block). Does not modify anything.
-    fn check_block(block: &Block, chain: &[Block], utxos: &HashMap<UtxoKey, TxOutput>) -> bool {
-        let prev = chain.last().unwrap();
+    /// Every consensus rule for `block` on top of the block whose header ends `recent`
+    /// (the last MEDIAN_TIME_SPAN headers), checked against `utxos` (the unspent outputs
+    /// before this block). Does not modify anything.
+    fn check_block(block: &Block, recent: &[Header], utxos: &HashMap<UtxoKey, TxOutput>) -> bool {
+        let prev = recent.last().unwrap();
         if block.index != prev.index + 1 || block.previous_hash != prev.hash {
             println!("Block {} is not linked to the previous block!", block.index);
             return false;
@@ -491,14 +572,14 @@ impl Blockchain {
             return false;
         }
         // Timestamps drive difficulty: must move past the median of recent blocks, and not run ahead of real time
-        let mut recent: Vec<u128> = chain.iter().rev().take(MEDIAN_TIME_SPAN).map(|b| b.timestamp).collect();
-        recent.sort_unstable();
+        let mut times: Vec<u128> = recent.iter().rev().take(MEDIAN_TIME_SPAN).map(|h| h.timestamp).collect();
+        times.sort_unstable();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        if block.timestamp <= recent[recent.len() / 2] || block.timestamp > now + MAX_FUTURE_DRIFT_MS {
+        if block.timestamp <= times[times.len() / 2] || block.timestamp > now + MAX_FUTURE_DRIFT_MS {
             println!("Block {} has an invalid timestamp {}", block.index, block.timestamp);
             return false;
         }
-        if !block.is_valid(&Self::difficulty_for(chain)) {
+        if !block.is_valid(&Self::difficulty_for(recent)) {
             println!("Block {} has invalid PoW", block.index);
             return false;
         }
@@ -533,75 +614,91 @@ impl Blockchain {
         true
     }
 
-    pub fn replace_chain(&mut self, new_chain: Vec<Block>) -> bool {
-        if new_chain.len() <= self.chain.len() {
+    /// Switch to `blocks`, a branch that forks off right after block `ancestor`, if it makes the
+    /// chain longer and every block is valid. On failure nothing changes.
+    fn reorg(&mut self, ancestor: u32, blocks: &[Block]) -> bool {
+        let tip = self.height();
+        if ancestor + blocks.len() as u32 <= tip {
             println!("Received chain is not longer than current chain.");
             return false;
         }
 
-        if !Self::is_chain_valid(&new_chain) {
-            println!("Received chain is invalid.");
-            return false;
+        // Unspent outputs as of `ancestor`: undo our blocks above it, or replay from genesis
+        let depth = (tip - ancestor) as usize;
+        let (mut utxos, mut undo) = if depth <= self.undo.len() {
+            // shortcut: copies the UTXO set per reorg; fine while it fits in memory twice
+            let (mut utxos, mut undo) = (self.utxo_set.clone(), self.undo.clone());
+            for height in (ancestor + 1..=tip).rev() {
+                Self::disconnect(&mut utxos, &self.block(height).unwrap(), &undo.pop_back().unwrap());
+            }
+            (utxos, undo)
+        } else {
+            println!("Reorg deeper than {} blocks: replaying the chain from disk", self.undo.len());
+            let (mut utxos, mut undo) = (HashMap::new(), VecDeque::new());
+            for height in 0..=ancestor {
+                push_undo(&mut undo, Self::apply_to(&mut utxos, &self.block(height).unwrap()));
+            }
+            (utxos, undo)
+        };
+
+        // Check the new branch on top of `ancestor` before touching anything
+        let mut window = self.headers[(ancestor as usize + 1).saturating_sub(MEDIAN_TIME_SPAN)..=ancestor as usize].to_vec();
+        for block in blocks {
+            if !Self::check_block(block, &window, &utxos) {
+                println!("Received chain is invalid.");
+                return false;
+            }
+            push_undo(&mut undo, Self::apply_to(&mut utxos, block));
+            window.push(Header::new(block, 0, 0));
+            if window.len() > MEDIAN_TIME_SPAN {
+                window.remove(0);
+            }
         }
 
-        println!("Replacing current chain with new longer chain (len {})", new_chain.len());
-        self.chain = new_chain;
-        // Rebuild UTXO set from scratch after chain replacement
-        self.rebuild_utxo_set();
+        println!("Reorg: replacing {} blocks above height {} with {} new ones", depth, ancestor, blocks.len());
+        self.truncate_after(ancestor);
+        for block in blocks {
+            self.append_block(block);
+        }
+        self.utxo_set = utxos;
+        self.undo = undo;
         self.refresh_mempool();
-        self.saved_len = 0; // earlier blocks changed: rewrite the file
-        self.save_chain();
+        self.save_mempool();
         true
     }
 
     /// Create locator hashes: a list of block hashes from tip backwards.
     /// Used to find the common ancestor with a peer.
     pub fn create_locator_hashes(&self) -> Vec<String> {
-        self.chain.iter().rev().take(50).map(|b| b.hash.clone()).collect()
+        self.headers.iter().rev().take(50).map(|h| h.hash.clone()).collect()
     }
 
-    /// Find the highest block index that we share with the locator list.
+    /// Our highest block that is in the locator list (the peer's last blocks).
+    /// Looks only near our tip, so a peer cannot make us walk the whole chain.
     pub fn find_common_ancestor(&self, locators: &[String]) -> Option<u32> {
-        // Iterate through locators (which are from tip backwards)
-        // The first one we recognize is the common ancestor (latest shared block)
-        for hash in locators {
-            if let Some(block) = self.chain.iter().find(|b| &b.hash == hash) {
-                return Some(block.index);
-            }
-        }
-        None
+        self.headers.iter().rev()
+            .take(MAX_UNDO_BLOCKS + locators.len())
+            .find(|h| locators.contains(&h.hash))
+            .map(|h| h.index)
     }
-
-    /// Rebuild the entire UTXO set by replaying all blocks.
-    /// Used after chain replacement or initial sync.
-    pub fn rebuild_utxo_set(&mut self) {
-        self.utxo_set.clear();
-        for block in &self.chain {
-            Self::apply_to(&mut self.utxo_set, block);
-        }
-    }
-
-
 
     /// Try to add a single block received from the network
     pub fn try_add_block(&mut self, block: Block) -> AddBlockResult {
-        let tip = self.chain.last().unwrap();
-
         // Already have this exact block?
-        if self.chain.iter().any(|b| b.hash == block.hash) {
+        if self.headers.get(block.index as usize).is_some_and(|h| h.hash == block.hash) {
             return AddBlockResult::Exists;
         }
 
+        let tip = self.tip().clone();
         // Direct link: block is the next in sequence
         if block.index == tip.index + 1 && block.previous_hash == tip.hash {
-            if !Self::check_block(&block, &self.chain, &self.utxo_set) {
+            if !Self::check_block(&block, self.recent(), &self.utxo_set) {
                 return AddBlockResult::Invalid;
             }
-            self.apply_block(&block);
-            self.chain.push(block.clone());
+            self.connect(&block);
             self.drain_pending();
             self.refresh_mempool();
-            self.save_chain();
+            self.save_mempool();
             return AddBlockResult::Added;
         }
 
@@ -632,15 +729,9 @@ impl Blockchain {
             return AddBlockResult::Orphan(tip.index); 
         }
 
-        // Old/duplicate block or Fork
+        // Different hash at a height we have => FORK (same hash returned Exists above)
         if block.index <= tip.index {
-            if let Some(existing) = self.chain.get(block.index as usize) {
-                if existing.hash == block.hash {
-                    return AddBlockResult::Exists;
-                }
-                // Different hash at existing height => FORK
-                return AddBlockResult::Fork;
-            }
+            return AddBlockResult::Fork;
         }
         
         AddBlockResult::Exists
@@ -660,19 +751,13 @@ impl Blockchain {
                 AddBlockResult::Orphan(_) | AddBlockResult::Fork => {
                     println!("DEBUG: Fork/Orphan at block {}. Checking if batch allows reorg...", block.index);
                     // Does this block connect to a known ancestor?
-                    if let Some(ancestor_idx) = self.chain.iter().position(|b| b.hash == block.previous_hash) {
+                    let ancestor = block.index.checked_sub(1)
+                        .filter(|&a| self.headers.get(a as usize).is_some_and(|h| h.hash == block.previous_hash));
+                    if let Some(ancestor_idx) = ancestor {
                          println!("🔱 Potential Fork detected at height {}. Attempting reorg with batch...", ancestor_idx + 1);
-                         
-                         // Construct candidate chain: Genesis...Ancestor + Rest of Batch
-                         // We use blocks[i..] to get the current block and all subsequent ones
-                         let mut candidate = self.chain[0..=ancestor_idx].to_vec();
-                         candidate.extend(blocks[i..].to_vec());
-                         
-                         if self.replace_chain(candidate) {
+                         if self.reorg(ancestor_idx, &blocks[i..]) {
                              println!("DEBUG: Reorg successful via batch!");
-                             // If reorg succeeds, we effectively "added" the whole batch (or the relevant part)
-                             // and established a new main chain.
-                             // We return success (None error).
+                             // The batch from here on is now our main chain
                              return (blocks.len() as u32, None);
                          } else {
                              println!("DEBUG: Reorg failed verification.");
@@ -694,15 +779,13 @@ impl Blockchain {
     }
 
     /// Drain pending_blocks that can now link to the chain tip
-    /// The caller saves the chain afterwards.
     fn drain_pending(&mut self) {
         loop {
-            let next_idx = self.chain.last().unwrap().index + 1;
+            let next_idx = self.height() + 1;
             if let Some(block) = self.pending_blocks.remove(&next_idx) {
-                if Self::check_block(&block, &self.chain, &self.utxo_set) {
+                if Self::check_block(&block, self.recent(), &self.utxo_set) {
                     println!("🔗 Linking buffered block {}", next_idx);
-                    self.apply_block(&block);
-                    self.chain.push(block);
+                    self.connect(&block);
                 } else {
                     println!("Buffered block {} invalid, discarding.", next_idx);
                     break;
@@ -714,11 +797,18 @@ impl Blockchain {
     }
 }
 
+#[cfg(test)]
+impl Blockchain {
+    fn blocks_from(&self, start: u32) -> Vec<Block> {
+        (start..=self.height()).map(|i| self.block(i).unwrap()).collect()
+    }
+}
+
 impl std::fmt::Display for Blockchain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "\n⛓️  Blockchain:")?;
-        for block in &self.chain {
-            writeln!(f, "{:?}", block)?;
+        for i in 0..=self.height() {
+            writeln!(f, "{:?}", self.block(i).unwrap())?;
         }
         Ok(())
     }
@@ -737,7 +827,7 @@ mod tests {
         for _ in 0..n {
             bc.add_block(vec![]);
         }
-        bc.chain.into_iter().skip(1).collect()
+        bc.blocks_from(1)
     }
 
     // ── Parallel Sync Tests ──────────────────────────────────────────────
@@ -752,14 +842,14 @@ mod tests {
         assert_eq!(bc.try_add_block(blocks[2].clone()), AddBlockResult::Buffered);
         assert_eq!(bc.try_add_block(blocks[3].clone()), AddBlockResult::Buffered);
         assert_eq!(bc.try_add_block(blocks[4].clone()), AddBlockResult::Buffered);
-        assert_eq!(bc.chain.len(), 1);
+        assert_eq!((bc.height() + 1), 1);
         assert_eq!(bc.pending_blocks.len(), 3);
 
         assert_eq!(bc.try_add_block(blocks[0].clone()), AddBlockResult::Added);
-        assert_eq!(bc.chain.len(), 2);
+        assert_eq!((bc.height() + 1), 2);
 
         assert_eq!(bc.try_add_block(blocks[1].clone()), AddBlockResult::Added);
-        assert_eq!(bc.chain.len(), 6);
+        assert_eq!((bc.height() + 1), 6);
         assert_eq!(bc.pending_blocks.len(), 0);
         assert!(bc.validate_chain());
         
@@ -777,7 +867,7 @@ mod tests {
         let (added, _) = bc.try_add_block_batch(blocks);
         // Should add all 5 immediately
         assert_eq!(added, 5);
-        assert_eq!(bc.chain.len(), 6);
+        assert_eq!((bc.height() + 1), 6);
         assert_eq!(bc.pending_blocks.len(), 0);
         assert!(bc.validate_chain());
 
@@ -804,7 +894,7 @@ mod tests {
         let peer1_batch = vec![b0.clone(), b1.clone(), b2.clone()];
         let (added, _) = bc.try_add_block_batch(peer1_batch);
         assert_eq!(added, 3);
-        assert_eq!(bc.chain.len(), 7);
+        assert_eq!((bc.height() + 1), 7);
         assert_eq!(bc.pending_blocks.len(), 0);
         assert!(bc.validate_chain());
 
@@ -821,7 +911,7 @@ mod tests {
 
         assert_eq!(bc.try_add_block(blocks[0].clone()), AddBlockResult::Added);
         assert_eq!(bc.try_add_block(blocks[0].clone()), AddBlockResult::Exists);
-        assert_eq!(bc.chain.len(), 2);
+        assert_eq!((bc.height() + 1), 2);
 
         let _ = std::fs::remove_file(filename);
         let _ = std::fs::remove_file("test_chain_helper_dup.json");
@@ -835,14 +925,14 @@ mod tests {
         let mut bc = Blockchain::new(filename);
 
         bc.try_add_block_batch(blocks[6..9].to_vec());
-        assert_eq!(bc.chain.len(), 1);
+        assert_eq!((bc.height() + 1), 1);
 
         bc.try_add_block_batch(blocks[3..6].to_vec());
-        assert_eq!(bc.chain.len(), 1);
+        assert_eq!((bc.height() + 1), 1);
 
         let (added, _) = bc.try_add_block_batch(blocks[0..3].to_vec());
         assert_eq!(added, 3);
-        assert_eq!(bc.chain.len(), 10);
+        assert_eq!((bc.height() + 1), 10);
         assert_eq!(bc.pending_blocks.len(), 0);
         assert!(bc.validate_chain());
 
@@ -975,7 +1065,7 @@ mod tests {
         for b in &common { chain_a.try_add_block(b.clone()); }
         // Mine block 3A
         chain_a.add_block(vec![]); 
-        let _block_3a = chain_a.chain.last().unwrap().clone();
+        let _block_3a = chain_a.tip().clone();
 
         // 3. Chain B: Extend common by 3 blocks (longer)
         let filename_b = "test_chain_reorg_b.json";
@@ -993,7 +1083,7 @@ mod tests {
         
         // Get the new blocks from B (excluding common 0,1,2)
         // Chain B: 0, 1, 2, 3, 4, 5
-        let new_blocks_b: Vec<Block> = chain_b.chain.iter().skip(3).cloned().collect(); 
+        let new_blocks_b: Vec<Block> = chain_b.blocks_from(3); 
         
         // 4. Try to add Chain B blocks to Chain A
         // `try_add_block_batch` should trigger reorg because 3,4,5 is longer than 3A
@@ -1001,8 +1091,8 @@ mod tests {
         
         // Verified: It should switch to Chain B
         assert_eq!(result, 3); // 3 blocks added (reorg success)
-        assert_eq!(chain_a.chain.len(), 6); // 0,1,2,3,4,5
-        assert_eq!(chain_a.chain.last().unwrap().hash, chain_b.chain.last().unwrap().hash);
+        assert_eq!((chain_a.height() + 1), 6); // 0,1,2,3,4,5
+        assert_eq!(chain_a.tip().hash, chain_b.tip().hash);
         
         // Cleanup
         let _ = std::fs::remove_file(filename);
@@ -1017,7 +1107,7 @@ mod tests {
         let mut coinbase = Transaction::new_coinbase(to, 1);
         coinbase.outputs[0].amount = amount;
         coinbase.id = coinbase.calculate_hash();
-        let tip = bc.chain.last().unwrap();
+        let tip = bc.tip();
         let mut block = Block::new(1, vec![coinbase], tip.hash.clone(), bc.get_difficulty());
         if mine {
             block.mine_block(&std::sync::atomic::AtomicBool::new(false));
@@ -1122,7 +1212,7 @@ mod tests {
         let filename = "test_chain_timestamps.json";
         let _ = std::fs::remove_file(filename);
         let mut bc = Blockchain::new(filename);
-        let tip = bc.chain.last().unwrap().hash.clone();
+        let tip = bc.tip().hash.clone();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
 
         for timestamp in [0, now + 3 * 60 * 60 * 1000] {
@@ -1145,19 +1235,19 @@ mod tests {
         bc.add_block(vec![]);
         bc.add_block(vec![]);
         assert_eq!(lines(), 3, "one line per block, appended");
-        let tip = bc.chain.last().unwrap().hash.clone();
+        let tip = bc.tip().hash.clone();
 
         // Simulate a crash halfway through appending block 3
         let mut f = std::fs::OpenOptions::new().append(true).open(filename).unwrap();
         std::io::Write::write_all(&mut f, b"{\"index\":3,\"times").unwrap();
 
         let mut reloaded = Blockchain::new(filename);
-        assert_eq!(reloaded.chain.len(), 3);
-        assert_eq!(reloaded.chain.last().unwrap().hash, tip);
+        assert_eq!((reloaded.height() + 1), 3);
+        assert_eq!(reloaded.tip().hash, tip);
         assert_eq!(lines(), 3, "torn line removed from the file");
 
         reloaded.add_block(vec![]);
-        assert_eq!(Blockchain::new(filename).chain.len(), 4);
+        assert_eq!((Blockchain::new(filename).height() + 1), 4);
 
         let _ = std::fs::remove_file(filename);
     }
@@ -1173,7 +1263,7 @@ mod tests {
         let mut chain_a = Blockchain::new(file_a);
         for b in &common { chain_a.try_add_block(b.clone()); }
         chain_a.add_block(vec![]);
-        let tip_a = chain_a.chain.last().unwrap().hash.clone();
+        let tip_a = chain_a.tip().hash.clone();
 
         // Longer fork whose first block pays its miner far more than the reward
         // (add_block mines locally without checking, so it can build this)
@@ -1186,11 +1276,11 @@ mod tests {
         chain_b.add_block(vec![greedy]);
         chain_b.add_block(vec![]);
         chain_b.add_block(vec![]);
-        let fork: Vec<Block> = chain_b.chain.iter().skip(3).cloned().collect();
+        let fork: Vec<Block> = chain_b.blocks_from(3);
 
         chain_a.try_add_block_batch(fork);
 
-        assert_eq!(chain_a.chain.last().unwrap().hash, tip_a, "Must keep the honest chain");
+        assert_eq!(chain_a.tip().hash, tip_a, "Must keep the honest chain");
         assert_eq!(chain_a.get_balance(&eve.get_address()), 0);
 
         let _ = std::fs::remove_file(file_a);
@@ -1350,6 +1440,81 @@ mod tests {
         cb1.id = cb1.calculate_hash();
         assert!(!bc.validate_transaction(&cb1, 1), "reward without height");
 
+        let _ = std::fs::remove_file(filename);
+    }
+
+    /// Replace a block holding payments (one spends an output made in the same block) with a
+    /// longer branch. The UTXO set must match the other node's, and a fresh load of the file.
+    fn reorg_restores_utxos(replay_from_disk: bool) {
+        let fa = format!("test_reorg_undo_{replay_from_disk}_a.json");
+        let fb = format!("test_reorg_undo_{replay_from_disk}_b.json");
+        for f in [&fa, &fb] {
+            let _ = std::fs::remove_file(f);
+            let _ = std::fs::remove_file(format!("{f}.mempool"));
+        }
+        let (alice, bob, carol) = (Wallet::new(), Wallet::new(), Wallet::new());
+
+        let mut a = Blockchain::new(&fa);
+        let mut b = Blockchain::new(&fb);
+        a.add_block(vec![Transaction::new_coinbase(&alice.get_address(), 1)]);
+        assert_eq!(b.try_add_block(a.block(1).unwrap()), AddBlockResult::Added);
+
+        // a's block 2: alice pays bob, bob pays carol out of that same payment
+        let (inputs, _) = a.find_spendable_outputs(&alice.get_address(), 30 * COIN);
+        let pay = Transaction::new(inputs, &bob.get_address(), 30 * COIN, &alice);
+        let pay_on = Transaction::new(vec![(pay.id.clone(), 0, 30 * COIN)], &carol.get_address(), 10 * COIN, &bob);
+        a.add_block(vec![Transaction::new_coinbase(&alice.get_address(), 2), pay, pay_on]);
+        assert_eq!(a.get_balance(&carol.get_address()), 10 * COIN);
+
+        // b's longer branch from block 1
+        b.add_block(vec![Transaction::new_coinbase(&carol.get_address(), 2)]);
+        b.add_block(vec![Transaction::new_coinbase(&carol.get_address(), 3)]);
+
+        if replay_from_disk {
+            a.undo.clear(); // as if block 2 were deeper than the undo we keep
+        }
+        let (added, failure) = a.try_add_block_batch(b.blocks_from(2));
+        assert_eq!((added, failure), (2, None));
+        assert_eq!(a.tip().hash, b.tip().hash);
+        assert_eq!(a.utxo_set, b.utxo_set, "undo must restore exactly the outputs block 2 spent");
+        assert_eq!(a.get_balance(&alice.get_address()), 50 * COIN);
+        assert_eq!(a.get_balance(&bob.get_address()), 0);
+        let reloaded = Blockchain::new(&fa);
+        assert_eq!(reloaded.tip().hash, b.tip().hash, "chain file holds the new branch");
+        assert_eq!(reloaded.utxo_set, a.utxo_set);
+
+        for f in [&fa, &fb] {
+            let _ = std::fs::remove_file(f);
+            let _ = std::fs::remove_file(format!("{f}.mempool"));
+        }
+    }
+
+    #[test]
+    fn test_reorg_undoes_blocks_in_memory() {
+        reorg_restores_utxos(false);
+    }
+
+    #[test]
+    fn test_reorg_deeper_than_undo_replays_from_disk() {
+        reorg_restores_utxos(true);
+    }
+
+    #[test]
+    fn test_blocks_are_read_back_from_disk() {
+        let filename = "test_chain_read_back.json";
+        let _ = std::fs::remove_file(filename);
+        let mut bc = Blockchain::new(filename);
+        let alice = Wallet::new();
+        bc.add_block(vec![Transaction::new_coinbase(&alice.get_address(), 1)]);
+        bc.add_block(vec![]);
+        let reloaded = Blockchain::new(filename);
+        for i in 0..=2 {
+            let (x, y) = (bc.block(i).unwrap(), reloaded.block(i).unwrap());
+            assert_eq!((x.hash, x.transactions.len()), (y.hash.clone(), y.transactions.len()));
+            assert_eq!(y.hash, y.calculate_hash());
+        }
+        assert!(bc.block(3).is_none());
+        assert!(reloaded.validate_chain());
         let _ = std::fs::remove_file(filename);
     }
 }

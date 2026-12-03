@@ -524,12 +524,12 @@ pub fn handle_swarm_event(
                             };
 
                             // The range comes from the peer: clamp it to our tip and a max batch
-                            let tip = blockchain.chain.last().unwrap().index;
+                            let tip = blockchain.height();
                             let end_height = request.end_height
                                 .min(tip)
                                 .min(start_height.saturating_add(MAX_BLOCKS_PER_RESPONSE - 1));
                             let blocks: Vec<Block> = (start_height..=end_height)
-                                .filter_map(|i| blockchain.chain.get(i as usize).cloned())
+                                .filter_map(|i| blockchain.block(i))
                                 .collect();
 
                             println!("📤 Sending {} blocks to {}", blocks.len(), peer);
@@ -552,9 +552,9 @@ pub fn handle_swarm_event(
                                 let (added, failure) = blockchain.try_add_block_batch(response.blocks);
                                 
                                 if added > 0 {
-                                    println!("✅ Added {} blocks. Chain height: {}", added, blockchain.chain.len() - 1);
+                                    println!("✅ Added {} blocks. Chain height: {}", added, blockchain.height());
                                     if sync_manager.is_idle() {
-                                        println!("🎉 Sync complete! Height: {}", blockchain.chain.last().unwrap().index);
+                                        println!("🎉 Sync complete! Height: {}", blockchain.height());
                                         // Caught up: the status answers now trigger the mempool fetch
                                         request_status(swarm);
                                     }
@@ -610,7 +610,7 @@ pub fn handle_swarm_event(
             match event {
                 request_response::Event::Message { peer, message: request_response::Message::Request { request, channel, .. }, .. } => {
                     let response = match request {
-                        PeerRequest::Status => PeerResponse::Status { height: blockchain.chain.last().unwrap().index },
+                        PeerRequest::Status => PeerResponse::Status { height: blockchain.height() },
                         PeerRequest::Mempool => {
                             let mut size = 0;
                             PeerResponse::Mempool(blockchain.mempool.iter()
@@ -630,7 +630,7 @@ pub fn handle_swarm_event(
                     match response {
                         PeerResponse::Status { height } => {
                             println!("Peer {} is at height {}", peer, height);
-                            let my_height = blockchain.chain.last().unwrap().index;
+                            let my_height = blockchain.height();
                             sync_manager.record_peer_height(peer, height, my_height);
                             // Its pending transactions spend coins from its chain: fetch them only once we have that chain
                             if height <= my_height && sync_manager.mempool_fetched.insert(peer) {
@@ -666,17 +666,17 @@ pub fn handle_swarm_event(
                         // New mined block (gossip broadcast)
                         Ok(NetworkMessage::Block { block, request_id: _ }) => {
                             // Peer definitely has this block, so they are at least at this height
-                            let my_height = blockchain.chain.len() as u32;
+                            let my_height = blockchain.height() + 1;
                             sync_manager.record_peer_height(peer_id, block.index, my_height);
 
                             match blockchain.try_add_block(block.clone()) {
                                 AddBlockResult::Added => {
                                     println!("\n⛏️  New block {} from peer {}", block.index, peer_id);
-                                    println!("Chain height: {}", blockchain.chain.len() - 1);
+                                    println!("Chain height: {}", blockchain.height());
                                     (true, Accept)
                                 }
                                 AddBlockResult::Buffered => {
-                                    let my_height = blockchain.chain.len() as u32;
+                                    let my_height = blockchain.height() + 1;
                                     if block.index > my_height {
                                         println!("📦 Buffered future block {}. Triggering priority sync for {}-{}...", 
                                             block.index, my_height, block.index - 1);
