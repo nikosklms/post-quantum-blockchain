@@ -3,7 +3,7 @@ use std::collections::{hash_map::DefaultHasher, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 use libp2p::{
-    connection_limits, gossipsub, identify, identity, kad, mdns, noise, PeerId,
+    autonat, connection_limits, gossipsub, identify, identity, kad, mdns, noise, PeerId,
     swarm::{behaviour::toggle::Toggle, NetworkBehaviour, SwarmEvent},
     tcp, yamux, Swarm, ping,
     request_response, Multiaddr, StreamProtocol, multiaddr::Protocol,
@@ -11,13 +11,15 @@ use libp2p::{
 use crate::block::Block;
 use crate::blockchain::Blockchain;
 use crate::transaction::Transaction;
-use crate::sync::{SyncRequest, SyncResponse};
+use crate::sync::{PeerRequest, PeerResponse, SyncRequest, SyncResponse};
 
 const TOPIC: &str = "blocks";
 // Our own protocol names, so we never join another network's DHT (e.g. IPFS)
 const KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/blockchain/kad/1.0.0");
 const IDENTIFY_PROTOCOL: &str = "/blockchain/id/1.0.0";
 const MAX_CONNECTIONS: u32 = 100;
+// Stay under request-response's 10 MB response limit
+const MAX_MEMPOOL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Public nodes a fresh clone dials on start to join the network, e.g.
 /// "/dns4/seed.example.com/tcp/4001/p2p/12D3KooW...". Add yours once one runs with a fixed --port.
@@ -39,8 +41,10 @@ pub struct BlockchainBehaviour {
     pub mdns: Toggle<mdns::tokio::Behaviour>,
     pub identify: identify::Behaviour,
     pub kad: kad::Behaviour<kad::store::MemoryStore>,
+    pub autonat: autonat::Behaviour,
     pub ping: ping::Behaviour,
     pub direct_sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
+    pub peer_info: request_response::cbor::Behaviour<PeerRequest, PeerResponse>,
 }
 
 // ─── Peer Health Tracker ──────────────────────────────────────────────────────
@@ -92,6 +96,8 @@ struct InFlightRequest {
 pub struct SyncManager {
     /// Heights reported by peers via ChainParams
     pub peer_heights: HashMap<PeerId, u32>,
+    /// Peers whose mempool we already fetched (once per connection, after catching up to them)
+    pub mempool_fetched: std::collections::HashSet<PeerId>,
     /// Global work queue: chunks (start, end) we still need to fetch
     pub work_queue: VecDeque<(u32, u32)>,
     /// Per-peer in-flight requests
@@ -104,6 +110,7 @@ impl SyncManager {
     pub fn new() -> Self {
         Self {
             peer_heights: HashMap::new(),
+            mempool_fetched: std::collections::HashSet::new(),
             work_queue: VecDeque::new(),
             in_flight: HashMap::new(),
             scheduled_up_to: 0,
@@ -119,6 +126,7 @@ impl SyncManager {
     /// Remove a peer and re-queue any of its in-flight work
     pub fn remove_peer(&mut self, peer_id: &PeerId) {
         self.peer_heights.remove(peer_id);
+        self.mempool_fetched.remove(peer_id);
         if let Some(requests) = self.in_flight.remove(peer_id) {
             for req in requests {
                 println!("♻️  Re-queuing blocks {}-{} (peer disconnected)", req.start_height, req.end_height);
@@ -317,14 +325,28 @@ pub fn create_swarm(key: identity::Keypair, use_mdns: bool) -> Result<Swarm<Bloc
                 // Default is 64 KB; a block of ~20 transactions (ML-DSA keys and signatures) is larger
                 .max_transmit_size(crate::block::MAX_BLOCK_SIZE + 64 * 1024)
                 .validation_mode(gossipsub::ValidationMode::Strict)
+                .validate_messages()
                 .message_id_fn(message_id_fn)
                 .build()
                 .map_err(std::io::Error::other)?;
 
-            let gossipsub = gossipsub::Behaviour::new(
+            let mut gossipsub = gossipsub::Behaviour::new(
                 gossipsub::MessageAuthenticity::Signed(key.clone()),
                 gossipsub_config,
             )?;
+            // Peer scoring: each rejected message costs a peer score; at -80 its messages are ignored.
+            // Delivery-rate penalties are off: a quiet network (a block every ~10s) would punish honest peers.
+            let topic_score = gossipsub::TopicScoreParams {
+                topic_weight: 1.0,
+                mesh_message_deliveries_weight: 0.0,
+                mesh_failure_penalty_weight: 0.0,
+                invalid_message_deliveries_weight: -20.0,
+                invalid_message_deliveries_decay: 0.99,
+                ..Default::default()
+            };
+            let mut score = gossipsub::PeerScoreParams::default();
+            score.topics.insert(get_topic().hash(), topic_score);
+            gossipsub.with_peer_score(score, gossipsub::PeerScoreThresholds::default())?;
 
             let peer_id = key.public().to_peer_id();
             let mdns = Toggle::from(if use_mdns {
@@ -333,10 +355,11 @@ pub fn create_swarm(key: identity::Keypair, use_mdns: bool) -> Result<Swarm<Bloc
                 None
             });
             let identify = identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public()));
-            let mut kad = kad::Behaviour::with_config(
+            let kad = kad::Behaviour::with_config(
                 peer_id, kad::store::MemoryStore::new(peer_id), kad::Config::new(KAD_PROTOCOL));
-            // Answer DHT queries even without a confirmed public address, so peers can find each other
-            kad.set_mode(Some(kad::Mode::Server));
+            // The DHT starts as a client and serves others only once AutoNAT (peers dialing us back)
+            // or --external confirms a public address, so unreachable nodes are not handed out
+            let autonat = autonat::Behaviour::new(peer_id, autonat::Config::default());
             // No per-peer cap: mDNS dials every LAN address of a peer, and denied extras dropped whole links
             let limits = connection_limits::Behaviour::new(connection_limits::ConnectionLimits::default()
                 .with_max_established(Some(MAX_CONNECTIONS)));
@@ -351,8 +374,12 @@ pub fn create_swarm(key: identity::Keypair, use_mdns: bool) -> Result<Swarm<Bloc
                 )],
                 request_response::Config::default(),
             );
+            let peer_info = request_response::cbor::Behaviour::new(
+                [(StreamProtocol::new("/blockchain/status/1.0.0"), request_response::ProtocolSupport::Full)],
+                request_response::Config::default(),
+            );
 
-            Ok(BlockchainBehaviour { limits, gossipsub, mdns, identify, kad, ping, direct_sync })
+            Ok(BlockchainBehaviour { limits, gossipsub, mdns, identify, kad, autonat, ping, direct_sync, peer_info })
         })?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
@@ -373,14 +400,6 @@ pub enum NetworkMessage {
     Block { block: Block, request_id: String },
     /// A new transaction (broadcast to all)
     Transaction(Transaction),
-    /// Discovery: ask peers for their chain height
-    RequestChain { request_id: String },
-    /// Discovery: response with chain height
-    ChainParams { best_hash: String, height: u32, request_id: String },
-    /// Mempool sync: ask peers for their pending transactions
-    RequestMempool,
-    /// Mempool sync: response with pending transactions
-    MempoolTxs { transactions: Vec<Transaction> },
 }
 
 /// Serialize and broadcast a message on the topic; failures are only logged.
@@ -388,6 +407,14 @@ pub fn publish(swarm: &mut Swarm<BlockchainBehaviour>, msg: &NetworkMessage) {
     let json = serde_json::to_string(msg).expect("Failed to serialize message");
     if let Err(e) = swarm.behaviour_mut().gossipsub.publish(get_topic(), json.as_bytes()) {
         println!("Failed to publish message: {:?}", e);
+    }
+}
+
+/// Ask every connected peer for its height. Costs one message per peer, not one per node in the network.
+pub fn request_status(swarm: &mut Swarm<BlockchainBehaviour>) {
+    let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
+    for peer in peers {
+        swarm.behaviour_mut().peer_info.send_request(&peer, PeerRequest::Status);
     }
 }
 
@@ -444,6 +471,15 @@ pub fn handle_swarm_event(
             if !swarm.is_connected(&peer) {
                 let _ = swarm.dial(peer);
             }
+            false
+        }
+
+        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Kad(kad::Event::ModeChanged { new_mode })) => {
+            println!("DHT mode: {new_mode}");
+            false
+        }
+        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Autonat(autonat::Event::StatusChanged { new, .. })) => {
+            println!("Reachability: {new:?}");
             false
         }
 
@@ -519,6 +555,8 @@ pub fn handle_swarm_event(
                                     println!("✅ Added {} blocks. Chain height: {}", added, blockchain.chain.len() - 1);
                                     if sync_manager.is_idle() {
                                         println!("🎉 Sync complete! Height: {}", blockchain.chain.last().unwrap().index);
+                                        // Caught up: the status answers now trigger the mempool fetch
+                                        request_status(swarm);
                                     }
                                 }
                                 
@@ -567,33 +605,64 @@ pub fn handle_swarm_event(
             }
         }
 
-        // ── GossipSub (broadcasts: new blocks, txs, discovery) ──
+        // ── Peer info (request-response): height and mempool, one peer at a time ──
+        SwarmEvent::Behaviour(BlockchainBehaviourEvent::PeerInfo(event)) => {
+            match event {
+                request_response::Event::Message { peer, message: request_response::Message::Request { request, channel, .. }, .. } => {
+                    let response = match request {
+                        PeerRequest::Status => PeerResponse::Status { height: blockchain.chain.last().unwrap().index },
+                        PeerRequest::Mempool => {
+                            let mut size = 0;
+                            PeerResponse::Mempool(blockchain.mempool.iter()
+                                .take_while(|tx| {
+                                    size += serde_json::to_vec(tx).map_or(usize::MAX, |b| b.len());
+                                    size <= MAX_MEMPOOL_RESPONSE_BYTES
+                                })
+                                .cloned().collect())
+                        }
+                    };
+                    if swarm.behaviour_mut().peer_info.send_response(channel, response).is_err() {
+                        println!("Failed to answer {} (connection closed)", peer);
+                    }
+                    false
+                }
+                request_response::Event::Message { peer, message: request_response::Message::Response { response, .. }, .. } => {
+                    match response {
+                        PeerResponse::Status { height } => {
+                            println!("Peer {} is at height {}", peer, height);
+                            let my_height = blockchain.chain.last().unwrap().index;
+                            sync_manager.record_peer_height(peer, height, my_height);
+                            // Its pending transactions spend coins from its chain: fetch them only once we have that chain
+                            if height <= my_height && sync_manager.mempool_fetched.insert(peer) {
+                                swarm.behaviour_mut().peer_info.send_request(&peer, PeerRequest::Mempool);
+                            }
+                        }
+                        PeerResponse::Mempool(transactions) => {
+                            let added = transactions.into_iter().filter(|tx| blockchain.add_to_mempool(tx.clone())).count();
+                            if added > 0 {
+                                println!("📥 Received {} new mempool transactions", added);
+                            }
+                        }
+                    }
+                    false
+                }
+                request_response::Event::OutboundFailure { peer, error, .. } => {
+                    println!("⚠️  Status request to {} failed: {:?}", peer, error);
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        // ── GossipSub (broadcasts: new blocks and transactions) ──
         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Gossipsub(event)) => {
             match event {
-                gossipsub::Event::Message { propagation_source: peer_id, message, .. } => {
-                    let data = String::from_utf8_lossy(&message.data);
-                    match serde_json::from_str::<NetworkMessage>(&data) {
-                        // Discovery: peer asks for our chain status
-                        Ok(NetworkMessage::RequestChain { request_id }) => {
-                            let best = blockchain.chain.last().unwrap();
-                            let msg = NetworkMessage::ChainParams {
-                                best_hash: best.hash.clone(),
-                                height: best.index,
-                                request_id,
-                            };
-                            publish(swarm, &msg);
-                            false
-                        }
-
-                        // Discovery: peer tells us their height → feed SyncManager
-                        Ok(NetworkMessage::ChainParams { height, request_id: _, best_hash: _ }) => {
-                            println!("Peer {} is at height {}", peer_id, height);
-                            let my_height = blockchain.chain.last().unwrap().index;
-                            sync_manager.record_peer_height(peer_id, height, my_height);
-                            // No immediate sync trigger — tick() will handle scheduling
-                            false
-                        }
-
+                gossipsub::Event::Message { propagation_source: peer_id, message_id, message } => {
+                    use crate::blockchain::AddBlockResult;
+                    use gossipsub::MessageAcceptance::{Accept, Ignore, Reject};
+                    // Messages are held until we report on them: only what we checked travels on,
+                    // and peers that send invalid data lose score until they are ignored.
+                    let (chain_changed, acceptance) = match serde_json::from_slice::<NetworkMessage>(&message.data) {
                         // New mined block (gossip broadcast)
                         Ok(NetworkMessage::Block { block, request_id: _ }) => {
                             // Peer definitely has this block, so they are at least at this height
@@ -601,12 +670,12 @@ pub fn handle_swarm_event(
                             sync_manager.record_peer_height(peer_id, block.index, my_height);
 
                             match blockchain.try_add_block(block.clone()) {
-                                crate::blockchain::AddBlockResult::Added => {
+                                AddBlockResult::Added => {
                                     println!("\n⛏️  New block {} from peer {}", block.index, peer_id);
                                     println!("Chain height: {}", blockchain.chain.len() - 1);
-                                    true
+                                    (true, Accept)
                                 }
-                                crate::blockchain::AddBlockResult::Buffered => {
+                                AddBlockResult::Buffered => {
                                     let my_height = blockchain.chain.len() as u32;
                                     if block.index > my_height {
                                         println!("📦 Buffered future block {}. Triggering priority sync for {}-{}...", 
@@ -615,15 +684,17 @@ pub fn handle_swarm_event(
                                         let gap_end = (block.index - 1).min(my_height.saturating_add(SYNC_CHUNK_SIZE - 1));
                                         sync_manager.work_queue.push_front((my_height, gap_end));
                                     }
-                                    false
+                                    (false, Ignore)
                                 },
-                                crate::blockchain::AddBlockResult::Exists => false,
-                                crate::blockchain::AddBlockResult::Orphan(parent_idx) => {
+                                AddBlockResult::Exists => (false, Ignore),
+                                // Blocks we cannot check yet are not forwarded; nodes further away
+                                // catch up through the 30s status poll and sync instead
+                                AddBlockResult::Orphan(parent_idx) => {
                                     println!("🔍 Asking {} for parent block {}", peer_id, parent_idx);
                                     request_block(swarm, &peer_id, parent_idx);
-                                    false
+                                    (false, Ignore)
                                 }
-                                crate::blockchain::AddBlockResult::Fork => {
+                                AddBlockResult::Fork => {
                                     println!("🔱 Fork detected from peer {}. Triggering reorg sync...", peer_id);
                                     let locators = blockchain.create_locator_hashes();
                                     let req = crate::sync::SyncRequest {
@@ -632,60 +703,32 @@ pub fn handle_swarm_event(
                                         locators: Some(locators),
                                     };
                                     let _ = swarm.behaviour_mut().direct_sync.send_request(&peer_id, req);
-                                    false
+                                    (false, Ignore)
                                 }
-                                crate::blockchain::AddBlockResult::Invalid => {
+                                AddBlockResult::Invalid => {
                                     println!("Block {} from {} rejected.", block.index, peer_id);
-                                    false
+                                    (false, Reject)
                                 }
                             }
                         }
 
-                        // Transaction
+                        // Transaction; a refused one may only conflict with a tx we saw first, so it is not punished
                         Ok(NetworkMessage::Transaction(tx)) => {
                             if blockchain.add_to_mempool(tx) {
                                 println!("Transaction received and added to mempool.");
+                                (false, Accept)
+                            } else {
+                                (false, Ignore)
                             }
-                            false
-                        }
-
-                        // Mempool sync: peer is asking for our mempool
-                        Ok(NetworkMessage::RequestMempool) => {
-                            if !blockchain.mempool.is_empty() {
-                                println!("📤 Sending {} mempool txs to peers", blockchain.mempool.len());
-                                publish(swarm, &NetworkMessage::MempoolTxs { transactions: blockchain.mempool.clone() });
-                            }
-                            false
-                        }
-
-                        // Mempool sync: received mempool transactions from a peer
-                        Ok(NetworkMessage::MempoolTxs { transactions }) => {
-                            let mut added = 0;
-                            for tx in transactions {
-                                if blockchain.add_to_mempool(tx) {
-                                    added += 1;
-                                }
-                            }
-                            if added > 0 {
-                                println!("📥 Received {} new mempool transactions", added);
-                            }
-                            false
                         }
 
                         Err(e) => {
                             println!("Failed to deserialize gossip from {}: {}", peer_id, e);
-                            false
+                            (false, Reject)
                         }
-                    }
-                }
-
-                gossipsub::Event::Subscribed { peer_id, topic: _ } => {
-                    // New peer joined topic → ask for their chain height + mempool
-                    println!("🔄 New peer {} subscribed. Asking for chain status...", peer_id);
-                    publish(swarm, &NetworkMessage::RequestChain { request_id: random_id() });
-                    // Also request mempool from peers
-                    publish(swarm, &NetworkMessage::RequestMempool);
-                    false
+                    };
+                    let _ = swarm.behaviour_mut().gossipsub.report_message_validation_result(&message_id, &peer_id, acceptance);
+                    chain_changed
                 }
 
                 _ => false,
@@ -697,9 +740,13 @@ pub fn handle_swarm_event(
             println!("Listening on {address}");
             false
         }
-        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
             println!("Connection established with {}", peer_id);
             peer_tracker.add_peer(peer_id);
+            // A new peer: ask it (only it) for its height; its mempool follows once we caught up
+            if num_established.get() == 1 {
+                swarm.behaviour_mut().peer_info.send_request(&peer_id, PeerRequest::Status);
+            }
             false
         }
         SwarmEvent::ConnectionClosed { peer_id, cause, num_established, .. } => {

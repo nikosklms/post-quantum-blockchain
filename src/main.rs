@@ -81,10 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check for stale peers every 1 second
     let mut check_interval = interval(Duration::from_secs(1));
 
-    // Ask peers for their height every 30 seconds, so a missed block broadcast or a stale
-    // height reply cannot leave this node behind until the next block.
-    // shortcut: every peer answers every poll (n^2 messages); fine on a LAN, needs per-peer
-    // status exchange before a large public network.
+    // Ask connected peers for their height every 30 seconds, so a missed block broadcast
+    // cannot leave this node behind until the next block.
     let mut status_interval = interval(Duration::from_secs(30));
 
     // Subscribe to the blocks topic
@@ -98,6 +96,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{port}").parse()?)?;
     println!("Peer ID: {}", swarm.local_peer_id());
+    // A public address we know we have (port forwarding, or a server's IP): serve the DHT right away
+    for addr in args.windows(2).filter(|w| w[0] == "--external").map(|w| &w[1]) {
+        swarm.add_external_address(addr.parse().map_err(|e| format!("bad --external {addr}: {e}"))?);
+    }
 
     // Join the network through the bootstrap nodes and any --peer <multiaddr>; the DHT finds the rest
     let extra_peers = args.windows(2).filter(|w| w[0] == "--peer").map(|w| w[1].as_str());
@@ -363,8 +365,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     "sync" => {
                         println!("Requesting chain status from peers...");
-                        // Just send RequestChain — tick() will do the work
-                        network::publish(&mut swarm, &network::NetworkMessage::RequestChain { request_id: network::random_id() });
+                        // Ask peers for their height — tick() will do the work
+                        network::request_status(&mut swarm);
                         println!("Sync scheduler active ({})", sync_manager.status());
                     }
 
@@ -411,7 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = status_interval.tick() => {
                 // Reconnect to a bootstrap node that restarted, or we would stay cut off from it
                 network::dial_missing(&mut swarm, &bootstrap);
-                network::publish(&mut swarm, &network::NetworkMessage::RequestChain { request_id: network::random_id() });
+                network::request_status(&mut swarm);
             }
         }
     }

@@ -38,5 +38,9 @@ cargo run --release -- --datadir node1 --peer /ip4/203.0.113.7/tcp/4001/p2p/12D3
 ```
 `--peer` can be given several times. To make fresh clones join with no flags, add public node addresses to `BOOTSTRAP_PEERS` in `src/network.rs`.
 
+Nodes test whether they can be reached from outside (AutoNAT: peers try to dial them back). Only reachable nodes are handed out to others by the DHT. With port forwarding, or when the node is the first public one, say so directly with `--external /ip4/<public IP>/tcp/4001`.
+
 A node behind a home router without port forwarding can still mine and sync: it connects out to public nodes, but others cannot connect to it. `--no-mdns` turns off local discovery (useful on a server).
+
+**At scale:** new blocks and transactions spread through gossipsub, and each node checks a message before passing it on, so invalid data stops at the first honest node. Peers that send invalid data lose score and are then ignored. Heights and pending transactions are asked from directly connected peers only (at most 100), so a node's traffic does not grow with the size of the network.
 
