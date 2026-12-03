@@ -61,8 +61,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load or create wallet
     let wallet = Wallet::new_from_file(wallet_path.to_str().unwrap())?;
     
-    let public_key = wallet.get_public_key();
-    println!("Public Key: {}", public_key);
+    let address = wallet.get_address();
+    println!("Address: {}", address);
     println!("(Start mining to earn coins!)");
 
     // Create and configure the P2P swarm
@@ -118,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(mined_block) = mining_receiver.recv() => {
                 println!("⛏️  Block mined successfully! Hash: {}", mined_block.hash);
                 blockchain.try_add_block(mined_block.clone());
-                let balance = blockchain.get_balance(&public_key);
+                let balance = blockchain.get_balance(&address);
                 println!("Block published to network. Your balance: {} coins", format_amount(balance));
                 network::publish(&mut swarm, &network::NetworkMessage::Block { block: mined_block, request_id: network::random_id() });
 
@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mining_batch_remaining -= 1;
                     start_mining_job(
                         &blockchain, 
-                        &public_key, 
+                        &address, 
                         mining_sender.clone(), 
                         &mut current_mining_cancellation_token
                     );
@@ -148,6 +148,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("Usage: sendtoaddress <receiver> <amount>");
                             continue;
                         }
+                        if !Wallet::is_valid_address(parts[1]) {
+                            println!("Invalid address: {}", parts[1]);
+                            continue;
+                        }
 
                         let amount = match parse_amount(parts[2]) {
                             Some(a) if a > 0 => a,
@@ -157,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         };
 
-                        let (inputs, total) = blockchain.find_spendable_outputs(&public_key, amount);
+                        let (inputs, total) = blockchain.find_spendable_outputs(&address, amount);
                         if total < amount {
                             println!("Insufficient balance! Have {}, need {}", format_amount(total), format_amount(amount));
                             continue;
@@ -191,6 +195,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("Mismatch: {} addresses but {} amounts", addrs.len(), amounts.len());
                             continue;
                         }
+                        if let Some(bad) = addrs.iter().find(|a| !Wallet::is_valid_address(a)) {
+                            println!("Invalid address: {}", bad);
+                            continue;
+                        }
 
                         let mut recipients: Vec<(&str, u64)> = Vec::new();
                         let mut total_needed: u64 = 0;
@@ -211,7 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if parse_error { continue; }
 
-                        let (inputs, total) = blockchain.find_spendable_outputs(&public_key, total_needed);
+                        let (inputs, total) = blockchain.find_spendable_outputs(&address, total_needed);
                         if total < total_needed {
                             println!("Insufficient balance! Have {}, need {}", format_amount(total), format_amount(total_needed));
                             continue;
@@ -245,7 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         
                         start_mining_job(
                             &blockchain, 
-                            &public_key, 
+                            &address, 
                             mining_sender.clone(), 
                             &mut current_mining_cancellation_token
                         );
@@ -268,7 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             mining_batch_remaining = count - 1;
                             start_mining_job(
                                 &blockchain, 
-                                &public_key, 
+                                &address, 
                                 mining_sender.clone(), 
                                 &mut current_mining_cancellation_token
                             );
@@ -278,16 +286,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "mine_local" => {
                         // Mine a local block with coinbase only (for testing conflicts)
                         let index = blockchain.chain.len() as u32;
-                        let coinbase = Transaction::new_coinbase(&public_key, index);
+                        let coinbase = Transaction::new_coinbase(&address, index);
                         blockchain.add_block(vec![coinbase]);
                         let block = blockchain.chain.last().unwrap();
                         println!("Local Block mined (hidden from peers)! Hash: {}", block.hash);
-                        println!("Your balance: {} coins", format_amount(blockchain.get_balance(&public_key)));
+                        println!("Your balance: {} coins", format_amount(blockchain.get_balance(&address)));
                     }
 
                     "balance" => {
-                        let balance = blockchain.get_balance(&public_key);
-                        println!("Wallet: {}", &public_key[..16]);
+                        let balance = blockchain.get_balance(&address);
+                        println!("Wallet: {}", address);
                         println!("Balance: {} coins", format_amount(balance));
                         println!("UTXOs: {}", blockchain.utxo_set.len());
                     }
@@ -350,7 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("🔄 Resuming batch mining on new tip...");
                             start_mining_job(
                                 &blockchain, 
-                                &public_key, 
+                                &address, 
                                 mining_sender.clone(), 
                                 &mut current_mining_cancellation_token
                             );
@@ -372,7 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Helper function to start mining a single block
 fn start_mining_job(
     blockchain: &Blockchain, 
-    public_key: &str, 
+    address: &str, 
     mining_sender: tokio::sync::mpsc::Sender<block::Block>,
     cancellation_token_store: &mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>
 ) {
@@ -381,7 +389,7 @@ fn start_mining_job(
     let previous_hash = blockchain.chain.last().unwrap().hash.clone();
 
     // Build transaction list: coinbase first, then mempool
-    let coinbase = Transaction::new_coinbase(public_key, index);
+    let coinbase = Transaction::new_coinbase(address, index);
     let reward = transaction::block_reward(index);
     let mut txs: Vec<Transaction> = vec![coinbase];
     let mempool_txs: Vec<Transaction> = blockchain.mempool.iter().take(2000).cloned().collect();

@@ -1,9 +1,12 @@
 use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 
-/// Algorithm ID: the first byte of every encoded public key, signature and wallet file.
+/// Algorithm ID: the first byte of every encoded public key, signature, address and wallet file.
 /// It lets a future scheme be added next to ML-DSA-65 without breaking existing keys.
+/// Keys, signatures and addresses are text in URL-safe base64 without padding (strict: one form per value).
 pub const ALG_ML_DSA_65: u8 = 1;
 
 #[derive(Clone)]
@@ -66,26 +69,45 @@ impl Wallet {
         }
     }
 
-    /// Sign a message and return the algorithm ID plus signature, hex encoded
+    /// Sign a message and return the algorithm ID plus signature, base64 encoded
     pub fn sign(&self, message: &[u8]) -> String {
         let mut signature = vec![0u8; 1 + ML_DSA_65_SIGNING.signature_len()];
         signature[0] = ALG_ML_DSA_65;
         self.key_pair.sign(message, &mut signature[1..]).expect("ML-DSA signing failed");
-        hex::encode(signature)
+        B64.encode(signature)
     }
 
-    /// Get the algorithm ID plus raw public key, hex encoded. This is also the address.
+    /// Get the algorithm ID plus raw public key, base64 encoded. Revealed only when spending.
     pub fn get_public_key(&self) -> String {
         let mut bytes = vec![ALG_ML_DSA_65];
         bytes.extend_from_slice(self.key_pair.public_key().as_ref());
-        hex::encode(bytes)
+        B64.encode(bytes)
+    }
+
+    /// The address that receives coins (44 characters).
+    pub fn get_address(&self) -> String {
+        Self::address_of(&self.get_public_key()).expect("own public key is valid base64")
+    }
+
+    /// Address for an encoded public key: algorithm ID byte + SHA-256 of the encoded key bytes, base64.
+    /// Returns None if `public_key` is not valid base64; it does not check the key itself.
+    pub fn address_of(public_key: &str) -> Option<String> {
+        let key = B64.decode(public_key).ok()?;
+        let mut address = vec![*key.first()?];
+        address.extend_from_slice(&Sha256::digest(&key));
+        Some(B64.encode(address))
+    }
+
+    /// True if `address` is a well-formed address for a known algorithm (guards against typos).
+    pub fn is_valid_address(address: &str) -> bool {
+        matches!(B64.decode(address), Ok(bytes) if bytes.len() == 33 && bytes[0] == ALG_ML_DSA_65)
     }
 
     /// Verify a signature for a given message and public key (static helper).
     /// Only the canonical encoding is accepted: matching algorithm IDs and exact raw lengths,
     /// so one key has exactly one address.
-    pub fn verify(message: &[u8], signature_hex: &str, public_key_hex: &str) -> bool {
-        let (Ok(pub_bytes), Ok(sig_bytes)) = (hex::decode(public_key_hex), hex::decode(signature_hex)) else {
+    pub fn verify(message: &[u8], signature: &str, public_key: &str) -> bool {
+        let (Ok(pub_bytes), Ok(sig_bytes)) = (B64.decode(public_key), B64.decode(signature)) else {
             return false;
         };
         match (pub_bytes.split_first(), sig_bytes.split_first()) {
@@ -141,26 +163,42 @@ mod tests {
     #[test]
     fn test_only_canonical_encoding_verifies() {
         let alice = Wallet::new();
-        let sig = alice.sign(b"msg");
-        let pk = alice.get_public_key();
+        let sig = B64.decode(alice.sign(b"msg")).unwrap();
+        let pk = B64.decode(alice.get_public_key()).unwrap();
+        let check = |sig: &[u8], pk: &[u8]| Wallet::verify(b"msg", &B64.encode(sig), &B64.encode(pk));
+        let with = |bytes: &[u8], f: &dyn Fn(&mut Vec<u8>)| { let mut b = bytes.to_vec(); f(&mut b); b };
 
+        assert!(check(&sig, &pk));
         // Unknown algorithm ID on the key or the signature
-        assert!(!Wallet::verify(b"msg", &sig, &format!("02{}", &pk[2..])));
-        assert!(!Wallet::verify(b"msg", &format!("02{}", &sig[2..]), &pk));
+        assert!(!check(&sig, &with(&pk, &|b| b[0] = 2)));
+        assert!(!check(&with(&sig, &|b| b[0] = 2), &pk));
         // Extra or missing bytes
-        assert!(!Wallet::verify(b"msg", &sig, &format!("{pk}00")));
-        assert!(!Wallet::verify(b"msg", &format!("{sig}00"), &pk));
-        assert!(!Wallet::verify(b"msg", &sig[..sig.len() - 2], &pk));
+        assert!(!check(&sig, &with(&pk, &|b| b.push(0))));
+        assert!(!check(&with(&sig, &|b| b.push(0)), &pk));
+        assert!(!check(&with(&sig, &|b| { b.pop(); }), &pk));
+        // Same bytes in a non-canonical text form (padding, standard alphabet)
+        assert!(!Wallet::verify(b"msg", &format!("{}=", B64.encode(&sig)), &B64.encode(&pk)));
         // Sizes: 1 ID byte + ML-DSA-65 key (1952) and signature (3309)
-        assert_eq!(pk.len(), 2 * (1 + 1952));
-        assert_eq!(sig.len(), 2 * (1 + 3309));
+        assert_eq!((pk.len(), sig.len()), (1 + 1952, 1 + 3309));
+    }
+
+    #[test]
+    fn test_address_is_short_hash_of_key() {
+        let alice = Wallet::new();
+        let address = alice.get_address();
+
+        assert_eq!(address.len(), 44, "1 ID byte + 32-byte hash in base64");
+        assert!(Wallet::is_valid_address(&address));
+        assert_eq!(Wallet::address_of(&alice.get_public_key()), Some(address.clone()));
+        assert_ne!(Wallet::new().get_address(), address);
+        assert!(!Wallet::is_valid_address(&alice.get_public_key()), "a public key is not an address");
+        assert!(!Wallet::is_valid_address("not-an-address"));
     }
 
     /// NIST ACVP known-answer tests: proves aws-lc-rs computes ML-DSA-65 exactly as FIPS 204 says.
     #[test]
     fn test_nist_ml_dsa_65_vectors() {
         use aws_lc_rs::encoding::AsRawBytes;
-        use sha2::{Digest, Sha256};
 
         let doc: serde_json::Value =
             serde_json::from_str(include_str!("test_vectors/ml_dsa_65_nist.json")).unwrap();
@@ -179,9 +217,8 @@ mod tests {
 
         // sigVer: verification must give NIST's verdict, also through our encoding
         for case in doc["sigver"].as_array().unwrap() {
-            let pk = format!("{:02x}{}", ALG_ML_DSA_65, case["pk"].as_str().unwrap());
-            let sig = format!("{:02x}{}", ALG_ML_DSA_65, case["signature"].as_str().unwrap());
-            let ok = Wallet::verify(&unhex(&case["message"]), &sig, &pk);
+            let encode = |field: &str| B64.encode([vec![ALG_ML_DSA_65], unhex(&case[field])].concat());
+            let ok = Wallet::verify(&unhex(&case["message"]), &encode("signature"), &encode("pk"));
             assert_eq!(ok, case["testPassed"].as_bool().unwrap(), "sigVer tcId {}", case["tcId"]);
         }
     }

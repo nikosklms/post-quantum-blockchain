@@ -5,6 +5,7 @@ use num_traits::Num;
 
 use crate::block::Block;
 use crate::transaction::{Transaction, TxOutput, block_reward};
+use crate::wallet::Wallet;
 
 const TARGET_BLOCK_TIME: u64 = 10;
 const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 10;
@@ -182,22 +183,22 @@ impl Blockchain {
     }
 
     /// Get the balance of a public key by summing all UTXOs they own.
-    pub fn get_balance(&self, pub_key: &str) -> u64 {
+    pub fn get_balance(&self, address: &str) -> u64 {
         self.utxo_set
             .values()
-            .filter(|output| output.recipient == pub_key)
+            .filter(|output| output.recipient == address)
             .map(|output| output.amount)
             .sum()
     }
 
     /// Find spendable UTXOs for a given public key, up to the requested amount.
     /// Returns (Vec of (txid, output_index, amount), total accumulated).
-    pub fn find_spendable_outputs(&self, pub_key: &str, amount: u64) -> (Vec<(String, u32, u64)>, u64) {
+    pub fn find_spendable_outputs(&self, address: &str, amount: u64) -> (Vec<(String, u32, u64)>, u64) {
         let mut accumulated = 0;
         let mut unspent: Vec<(String, u32, u64)> = Vec::new();
 
         for ((txid, idx), output) in &self.utxo_set {
-            if output.recipient == pub_key {
+            if output.recipient == address {
                 accumulated += output.amount;
                 unspent.push((txid.clone(), *idx, output.amount));
                 if accumulated >= amount {
@@ -274,8 +275,8 @@ impl Blockchain {
             }
             match utxo(&key) {
                 Some(utxo) => {
-                    // The input's pub_key must match the UTXO's recipient
-                    if utxo.recipient != input.pub_key {
+                    // The input's public key must hash to the address that owns the UTXO
+                    if Wallet::address_of(&input.pub_key).as_deref() != Some(utxo.recipient.as_str()) {
                         println!("Transaction rejected: input pubkey doesn't match UTXO owner");
                         return false;
                     }
@@ -836,10 +837,10 @@ mod tests {
         let mut bc = Blockchain::new(filename);
         let miner = Wallet::new();
 
-        let coinbase = Transaction::new_coinbase(&miner.get_public_key(), 1);
+        let coinbase = Transaction::new_coinbase(&miner.get_address(), 1);
         bc.add_block(vec![coinbase]);
 
-        assert_eq!(bc.get_balance(&miner.get_public_key()), 50 * COIN);
+        assert_eq!(bc.get_balance(&miner.get_address()), 50 * COIN);
         assert_eq!(bc.utxo_set.len(), 1);
 
         let _ = std::fs::remove_file(filename);
@@ -854,17 +855,17 @@ mod tests {
         let bob = Wallet::new();
 
         // Mine a block to give Alice 50 coins
-        let coinbase = Transaction::new_coinbase(&alice.get_public_key(), 1);
+        let coinbase = Transaction::new_coinbase(&alice.get_address(), 1);
         bc.add_block(vec![coinbase]);
-        assert_eq!(bc.get_balance(&alice.get_public_key()), 50 * COIN);
+        assert_eq!(bc.get_balance(&alice.get_address()), 50 * COIN);
 
         // Alice sends 30 to Bob
-        let (inputs, _total) = bc.find_spendable_outputs(&alice.get_public_key(), 30 * COIN);
-        let tx = Transaction::new(inputs, &bob.get_public_key(), 30 * COIN, &alice);
+        let (inputs, _total) = bc.find_spendable_outputs(&alice.get_address(), 30 * COIN);
+        let tx = Transaction::new(inputs, &bob.get_address(), 30 * COIN, &alice);
         bc.add_block(vec![tx]);
 
-        assert_eq!(bc.get_balance(&alice.get_public_key()), 20 * COIN);
-        assert_eq!(bc.get_balance(&bob.get_public_key()), 30 * COIN);
+        assert_eq!(bc.get_balance(&alice.get_address()), 20 * COIN);
+        assert_eq!(bc.get_balance(&bob.get_address()), 30 * COIN);
 
         let _ = std::fs::remove_file(filename);
     }
@@ -878,16 +879,16 @@ mod tests {
         let bob = Wallet::new();
 
         // Mine a block to give Alice 50 coins
-        let coinbase = Transaction::new_coinbase(&alice.get_public_key(), 1);
+        let coinbase = Transaction::new_coinbase(&alice.get_address(), 1);
         bc.add_block(vec![coinbase]);
 
         // Alice creates a valid transaction
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
-        let tx = Transaction::new(inputs.clone(), &bob.get_public_key(), 50 * COIN, &alice);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_address(), 50 * COIN);
+        let tx = Transaction::new(inputs.clone(), &bob.get_address(), 50 * COIN, &alice);
         bc.add_block(vec![tx]);
 
         // Alice tries to spend the SAME UTXO again (double spend!)
-        let tx2 = Transaction::new(inputs, &bob.get_public_key(), 50 * COIN, &alice);
+        let tx2 = Transaction::new(inputs, &bob.get_address(), 50 * COIN, &alice);
         assert!(!bc.validate_transaction(&tx2, 3), "Double spend should be rejected");
 
         let _ = std::fs::remove_file(filename);
@@ -901,7 +902,7 @@ mod tests {
         let alice = Wallet::new();
 
         // Alice has 0 balance — no coinbase
-        let (inputs, total) = bc.find_spendable_outputs(&alice.get_public_key(), 100 * COIN);
+        let (inputs, total) = bc.find_spendable_outputs(&alice.get_address(), 100 * COIN);
         assert_eq!(total, 0);
         assert!(inputs.is_empty(), "Should find no UTXOs");
 
@@ -917,15 +918,15 @@ mod tests {
         let charlie = Wallet::new();
 
         // 1. Mine coins for Alice
-        let coinbase = Transaction::new_coinbase(&alice.get_public_key(), 1);
+        let coinbase = Transaction::new_coinbase(&alice.get_address(), 1);
         bc.add_block(vec![coinbase]);
 
         // 2. Create TX1: Alice -> Bob
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
-        let tx1 = Transaction::new(inputs.clone(), &bob.get_public_key(), 50 * COIN, &alice);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_address(), 50 * COIN);
+        let tx1 = Transaction::new(inputs.clone(), &bob.get_address(), 50 * COIN, &alice);
         
         // 3. Create TX2: Alice -> Charlie (USING SAME INPUTS)
-        let tx2 = Transaction::new(inputs, &charlie.get_public_key(), 50 * COIN, &alice);
+        let tx2 = Transaction::new(inputs, &charlie.get_address(), 50 * COIN, &alice);
 
         // 4. Add to mempool
         assert!(bc.add_to_mempool(tx1), "First TX should be accepted");
@@ -962,7 +963,7 @@ mod tests {
         
         // Mine block 3B (make it different so hash differs)
         let alice = Wallet::new();
-        let coinbase = Transaction::new_coinbase(&alice.get_public_key(), 3);
+        let coinbase = Transaction::new_coinbase(&alice.get_address(), 3);
         chain_b.add_block(vec![coinbase]); 
         // Mine 4B, 5B
         chain_b.add_block(vec![]);
@@ -1010,16 +1011,16 @@ mod tests {
         let eve = Wallet::new();
 
         // Fake hash, no mining work
-        let mut fake = block_paying(&bc, &eve.get_public_key(), 50 * COIN, false);
+        let mut fake = block_paying(&bc, &eve.get_address(), 50 * COIN, false);
         fake.hash = format!("{:064x}", 1);
         assert_eq!(bc.try_add_block(fake), AddBlockResult::Invalid);
 
         // Real work, but the coinbase pays far more than the reward
-        let greedy = block_paying(&bc, &eve.get_public_key(), 1_000_000 * COIN, true);
+        let greedy = block_paying(&bc, &eve.get_address(), 1_000_000 * COIN, true);
         assert_eq!(bc.try_add_block(greedy), AddBlockResult::Invalid);
 
         // Same block with an honest reward is accepted
-        let honest = block_paying(&bc, &eve.get_public_key(), 50 * COIN, true);
+        let honest = block_paying(&bc, &eve.get_address(), 50 * COIN, true);
         assert_eq!(bc.try_add_block(honest), AddBlockResult::Added);
 
         let _ = std::fs::remove_file(filename);
@@ -1033,10 +1034,10 @@ mod tests {
         let alice = Wallet::new();
         let bob = Wallet::new();
 
-        bc.add_block(vec![Transaction::new_coinbase(&alice.get_public_key(), 1)]);
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
+        bc.add_block(vec![Transaction::new_coinbase(&alice.get_address(), 1)]);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_address(), 50 * COIN);
         let doubled = vec![inputs[0].clone(), inputs[0].clone()];
-        let tx = Transaction::new(doubled, &bob.get_public_key(), 100 * COIN, &alice);
+        let tx = Transaction::new(doubled, &bob.get_address(), 100 * COIN, &alice);
 
         assert!(!bc.add_to_mempool(tx), "Same coin counted twice must be rejected");
 
@@ -1050,7 +1051,7 @@ mod tests {
         let mut bc = Blockchain::new(filename);
         let eve = Wallet::new();
 
-        let mut coinbase = Transaction::new_coinbase(&eve.get_public_key(), 1);
+        let mut coinbase = Transaction::new_coinbase(&eve.get_address(), 1);
         coinbase.outputs[0].amount = 1_000_000_000 * COIN;
         coinbase.id = coinbase.calculate_hash();
 
@@ -1080,12 +1081,12 @@ mod tests {
         let bob = Wallet::new();
         let charlie = Wallet::new();
 
-        bc.add_block(vec![Transaction::new_coinbase(&alice.get_public_key(), 1)]);
-        let (inputs, _) = bc.find_spendable_outputs(&alice.get_public_key(), 50 * COIN);
+        bc.add_block(vec![Transaction::new_coinbase(&alice.get_address(), 1)]);
+        let (inputs, _) = bc.find_spendable_outputs(&alice.get_address(), 50 * COIN);
 
         // X waits in our mempool; another block spends the same coin with Y
-        let x = Transaction::new(inputs.clone(), &bob.get_public_key(), 50 * COIN, &alice);
-        let y = Transaction::new(inputs, &charlie.get_public_key(), 50 * COIN, &alice);
+        let x = Transaction::new(inputs.clone(), &bob.get_address(), 50 * COIN, &alice);
+        let y = Transaction::new(inputs, &charlie.get_address(), 50 * COIN, &alice);
         assert!(bc.add_to_mempool(x));
         bc.add_block(vec![y]);
 
@@ -1155,7 +1156,7 @@ mod tests {
         // Longer fork whose first block pays its miner far more than the reward
         // (add_block mines locally without checking, so it can build this)
         let eve = Wallet::new();
-        let mut greedy = Transaction::new_coinbase(&eve.get_public_key(), 3);
+        let mut greedy = Transaction::new_coinbase(&eve.get_address(), 3);
         greedy.outputs[0].amount = 1_000_000 * COIN;
         greedy.id = greedy.calculate_hash();
         let mut chain_b = Blockchain::new(file_b);
@@ -1168,7 +1169,7 @@ mod tests {
         chain_a.try_add_block_batch(fork);
 
         assert_eq!(chain_a.chain.last().unwrap().hash, tip_a, "Must keep the honest chain");
-        assert_eq!(chain_a.get_balance(&eve.get_public_key()), 0);
+        assert_eq!(chain_a.get_balance(&eve.get_address()), 0);
 
         let _ = std::fs::remove_file(file_a);
         let _ = std::fs::remove_file(file_b);

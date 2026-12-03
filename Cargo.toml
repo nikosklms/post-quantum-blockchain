@@ -10,8 +10,11 @@ libp2p = { version = "0.54", features = ["tcp", "noise", "yamux", "gossipsub", "
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 rand = "0.8"
-hex = "0.4"
 sha2 = "0.10.9"
 num-bigint = "0.4"
 num-traits = "0.2"
 aws-lc-rs = "1.19.0"
+base64 = "0.23.1"
+
+[dev-dependencies]
+hex = "0.4"

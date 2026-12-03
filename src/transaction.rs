@@ -11,14 +11,14 @@ pub struct TxInput {
     pub txid: String,        // Hash of the transaction that created the UTXO
     pub output_index: u32,   // Which output of that transaction (0, 1, 2...)
     pub signature: String,   // Proof that the spender owns this UTXO
-    pub pub_key: String,     // Spender's public key (for verification)
+    pub pub_key: String,     // Spender's public key; its address must own the UTXO
 }
 
 /// A new coin created by a transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxOutput {
     pub amount: u64,         // Value of this coin, in units (1 coin = COIN units)
-    pub recipient: String,   // Owner's public key (who can spend this)
+    pub recipient: String,   // Owner's address (hash of their public key, see Wallet::address_of)
 }
 
 /// A UTXO-based transaction: destroys old coins (inputs) and creates new ones (outputs).
@@ -107,7 +107,7 @@ impl Transaction {
     /// Create a transaction with multiple recipients (like Bitcoin's sendmany).
     ///
     /// `utxo_inputs`: UTXOs being spent — Vec<(txid, output_index, amount)>
-    /// `recipients`: list of (recipient_pubkey, amount)
+    /// `recipients`: list of (recipient_address, amount)
     /// `wallet`: sender's wallet (for signing)
     pub fn new_multi(
         utxo_inputs: Vec<(String, u32, u64)>,
@@ -115,6 +115,7 @@ impl Transaction {
         wallet: &Wallet,
     ) -> Self {
         let sender_key = wallet.get_public_key();
+        let sender_address = wallet.get_address();
         let input_total: u64 = utxo_inputs.iter().map(|(_, _, a)| a).sum();
         let output_total: u64 = recipients.iter().map(|(_, a)| a).sum();
 
@@ -132,7 +133,7 @@ impl Transaction {
         if change > 0 {
             outputs.push(TxOutput {
                 amount: change,
-                recipient: sender_key.clone(),
+                recipient: sender_address,
             });
         }
 
@@ -221,7 +222,7 @@ mod tests {
     #[test]
     fn test_coinbase_transaction() {
         let wallet = Wallet::new();
-        let coinbase = Transaction::new_coinbase(&wallet.get_public_key(), 0);
+        let coinbase = Transaction::new_coinbase(&wallet.get_address(), 0);
 
         assert!(coinbase.is_coinbase());
         assert_eq!(coinbase.outputs.len(), 1);
@@ -246,14 +247,14 @@ mod tests {
 
         // Simulate Alice having a 50-coin UTXO with txid "aaa"
         let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
-        let tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30 * COIN, &alice);
+        let tx = Transaction::new(utxo_inputs, &bob.get_address(), 30 * COIN, &alice);
 
         // Should have 2 outputs: 30 to Bob, 20 change to Alice
         assert_eq!(tx.outputs.len(), 2);
         assert_eq!(tx.outputs[0].amount, 30 * COIN);
-        assert_eq!(tx.outputs[0].recipient, bob.get_public_key());
+        assert_eq!(tx.outputs[0].recipient, bob.get_address());
         assert_eq!(tx.outputs[1].amount, 20 * COIN);
-        assert_eq!(tx.outputs[1].recipient, alice.get_public_key());
+        assert_eq!(tx.outputs[1].recipient, alice.get_address());
 
         // Signatures should verify
         assert!(tx.verify_signatures());
@@ -265,7 +266,7 @@ mod tests {
         let bob = Wallet::new();
 
         let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
-        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30 * COIN, &alice);
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_address(), 30 * COIN, &alice);
 
         // Tamper: change the amount after signing
         tx.outputs[0].amount = 1000 * COIN;
@@ -284,10 +285,10 @@ mod tests {
         let eve = Wallet::new();
 
         let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
-        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 30 * COIN, &alice);
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_address(), 30 * COIN, &alice);
 
         // Eve redirects the payment but keeps the signed id
-        tx.outputs[0].recipient = eve.get_public_key();
+        tx.outputs[0].recipient = eve.get_address();
 
         assert!(!tx.verify_signatures());
     }
@@ -300,7 +301,7 @@ mod tests {
 
         // Eve tries to spend Alice's UTXO
         let utxo_inputs = vec![("aaa".to_string(), 0, 50 * COIN)];
-        let mut tx = Transaction::new(utxo_inputs, &bob.get_public_key(), 50 * COIN, &eve);
+        let mut tx = Transaction::new(utxo_inputs, &bob.get_address(), 50 * COIN, &eve);
 
         // Eve signs with her key, but claims Alice's pubkey
         tx.inputs[0].pub_key = alice.get_public_key();
