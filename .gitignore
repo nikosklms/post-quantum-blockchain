@@ -2,3 +2,6 @@
 /target
 docs/
 node*/
+wallet.json
+node_key
+blockchain_data.json*

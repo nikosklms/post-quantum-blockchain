@@ -4,7 +4,7 @@ A quantum-resistant PoW blockchain implementation in Rust, featuring:
 
 - **Post-Quantum Cryptography**: Uses **ML-DSA-65** signatures (NIST FIPS 204, via AWS's `aws-lc-rs`) for transaction security, resistant to Shor's algorithm.
 - **Nakamoto Consensus**: Longest Chain Rule with readjusting difficulty.
-- **P2P Networking (Local)**: Decentralized peer discovery via `libp2p`.
+- **P2P Networking**: `libp2p` with mDNS on the local network and a Kademlia DHT over the internet.
 - **Fork Resolution**: Robust chain reorganization to resolve forks and maintain consensus.
 - **UTXO Model**: Unspent Transaction Output model for tracking balances.
 
@@ -22,4 +22,21 @@ To run a node (e.g., node1), specify its data directory:
 ```bash
 cargo run --release -- --datadir node1
 ```
+
+### Joining over the internet
+Nodes on the same network find each other automatically (mDNS). Over the internet, a new node needs the address of one node that is already running; the DHT then finds the rest.
+
+**Run a public node** (a server with a public IP, or a home PC with the TCP port forwarded on the router):
+```bash
+cargo run --release -- --datadir node1 --port 4001
+```
+It prints `Peer ID: 12D3KooW...`. Its address is `/ip4/<public IP>/tcp/4001/p2p/<Peer ID>`, or `/dns4/<domain>/tcp/4001/p2p/<Peer ID>`. The peer ID is kept in `<datadir>/node_key`, so the address stays the same across restarts.
+
+**Join from anywhere:**
+```bash
+cargo run --release -- --datadir node1 --peer /ip4/203.0.113.7/tcp/4001/p2p/12D3KooW...
+```
+`--peer` can be given several times. To make fresh clones join with no flags, add public node addresses to `BOOTSTRAP_PEERS` in `src/network.rs`.
+
+A node behind a home router without port forwarding can still mine and sync: it connects out to public nodes, but others cannot connect to it. `--no-mdns` turns off local discovery (useful on a server).
 

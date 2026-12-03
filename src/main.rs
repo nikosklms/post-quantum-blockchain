@@ -66,7 +66,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("(Start mining to earn coins!)");
 
     // Create and configure the P2P swarm
-    let mut swarm = network::create_swarm()?;
+    let node_key = network::load_or_create_node_key(&data_dir.join("node_key"))?;
+    let mut swarm = network::create_swarm(node_key, !args.iter().any(|a| a == "--no-mdns"))?;
 
     // Create peer health tracker
     let mut peer_tracker = network::PeerHealthTracker::new(
@@ -90,8 +91,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let topic = network::get_topic();
     swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
 
-    // Listen on all interfaces, random port
-    swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+    // Listen on all interfaces; a public node needs a fixed --port others can reach
+    let port = match args.iter().position(|a| a == "--port") {
+        Some(idx) => args.get(idx + 1).and_then(|p| p.parse::<u16>().ok()).ok_or("--port needs a number")?,
+        None => 0,
+    };
+    swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{port}").parse()?)?;
+    println!("Peer ID: {}", swarm.local_peer_id());
+
+    // Join the network through the bootstrap nodes and any --peer <multiaddr>; the DHT finds the rest
+    let extra_peers = args.windows(2).filter(|w| w[0] == "--peer").map(|w| w[1].as_str());
+    let bootstrap: Vec<libp2p::Multiaddr> = network::BOOTSTRAP_PEERS.iter().copied().chain(extra_peers)
+        .filter_map(|addr| addr.parse().map_err(|e| println!("Bad peer address {addr}: {e}")).ok())
+        .collect();
+    network::dial_missing(&mut swarm, &bootstrap);
 
     println!("\nBlockchain P2P Node Started!");
     println!("Commands:");
@@ -396,6 +409,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             _ = status_interval.tick() => {
+                // Reconnect to a bootstrap node that restarted, or we would stay cut off from it
+                network::dial_missing(&mut swarm, &bootstrap);
                 network::publish(&mut swarm, &network::NetworkMessage::RequestChain { request_id: network::random_id() });
             }
         }

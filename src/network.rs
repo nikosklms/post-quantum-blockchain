@@ -3,10 +3,10 @@ use std::collections::{hash_map::DefaultHasher, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 use libp2p::{
-    gossipsub, mdns, noise, PeerId,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    connection_limits, gossipsub, identify, identity, kad, mdns, noise, PeerId,
+    swarm::{behaviour::toggle::Toggle, NetworkBehaviour, SwarmEvent},
     tcp, yamux, Swarm, ping,
-    request_response,
+    request_response, Multiaddr, StreamProtocol, multiaddr::Protocol,
 };
 use crate::block::Block;
 use crate::blockchain::Blockchain;
@@ -14,6 +14,14 @@ use crate::transaction::Transaction;
 use crate::sync::{SyncRequest, SyncResponse};
 
 const TOPIC: &str = "blocks";
+// Our own protocol names, so we never join another network's DHT (e.g. IPFS)
+const KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/blockchain/kad/1.0.0");
+const IDENTIFY_PROTOCOL: &str = "/blockchain/id/1.0.0";
+const MAX_CONNECTIONS: u32 = 100;
+
+/// Public nodes a fresh clone dials on start to join the network, e.g.
+/// "/dns4/seed.example.com/tcp/4001/p2p/12D3KooW...". Add yours once one runs with a fixed --port.
+pub const BOOTSTRAP_PEERS: &[&str] = &[];
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const SYNC_CHUNK_SIZE: u32 = 50;           // blocks per request
 const MAX_SYNC_AHEAD: u32 = 10_000;        // max blocks scheduled past our tip at once
@@ -26,8 +34,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(NetworkBehaviour)]
 pub struct BlockchainBehaviour {
+    pub limits: connection_limits::Behaviour,
     pub gossipsub: gossipsub::Behaviour,
-    pub mdns: mdns::tokio::Behaviour,
+    pub mdns: Toggle<mdns::tokio::Behaviour>,
+    pub identify: identify::Behaviour,
+    pub kad: kad::Behaviour<kad::store::MemoryStore>,
     pub ping: ping::Behaviour,
     pub direct_sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
 }
@@ -254,14 +265,46 @@ impl SyncManager {
 
 // ─── Swarm Construction ───────────────────────────────────────────────────────
 
-pub fn create_swarm() -> Result<Swarm<BlockchainBehaviour>, Box<dyn std::error::Error>> {
-    let swarm = libp2p::SwarmBuilder::with_new_identity()
+/// The node's libp2p identity, kept in a file so its peer id (part of its address) survives restarts.
+pub fn load_or_create_node_key(path: &std::path::Path) -> std::io::Result<identity::Keypair> {
+    match std::fs::read(path) {
+        Ok(bytes) => identity::Keypair::from_protobuf_encoding(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad node key {}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = identity::Keypair::generate_ed25519();
+            let bytes = key.to_protobuf_encoding().map_err(std::io::Error::other)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            std::io::Write::write_all(&mut opts.open(path)?, &bytes)?;
+            Ok(key)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Dial each address whose peer we are not connected to (addresses without /p2p/<id> are always dialed).
+pub fn dial_missing(swarm: &mut Swarm<BlockchainBehaviour>, addrs: &[Multiaddr]) {
+    for addr in addrs {
+        let peer = addr.iter().find_map(|p| match p { Protocol::P2p(id) => Some(id), _ => None });
+        if peer.is_none_or(|id| !swarm.is_connected(&id)) {
+            if let Err(e) = swarm.dial(addr.clone()) {
+                println!("Cannot dial {addr}: {e}");
+            }
+        }
+    }
+}
+
+pub fn create_swarm(key: identity::Keypair, use_mdns: bool) -> Result<Swarm<BlockchainBehaviour>, Box<dyn std::error::Error>> {
+    let swarm = libp2p::SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
             noise::Config::new,
             yamux::Config::default,
         )?
+        .with_dns()?
         .with_behaviour(|key| {
             let message_id_fn = |message: &gossipsub::Message| {
                 let mut s = DefaultHasher::new();
@@ -283,7 +326,20 @@ pub fn create_swarm() -> Result<Swarm<BlockchainBehaviour>, Box<dyn std::error::
                 gossipsub_config,
             )?;
 
-            let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id())?;
+            let peer_id = key.public().to_peer_id();
+            let mdns = Toggle::from(if use_mdns {
+                Some(mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)?)
+            } else {
+                None
+            });
+            let identify = identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public()));
+            let mut kad = kad::Behaviour::with_config(
+                peer_id, kad::store::MemoryStore::new(peer_id), kad::Config::new(KAD_PROTOCOL));
+            // Answer DHT queries even without a confirmed public address, so peers can find each other
+            kad.set_mode(Some(kad::Mode::Server));
+            // No per-peer cap: mDNS dials every LAN address of a peer, and denied extras dropped whole links
+            let limits = connection_limits::Behaviour::new(connection_limits::ConnectionLimits::default()
+                .with_max_established(Some(MAX_CONNECTIONS)));
 
             let ping = ping::Behaviour::new(ping::Config::new().with_interval(PING_INTERVAL));
 
@@ -296,7 +352,7 @@ pub fn create_swarm() -> Result<Swarm<BlockchainBehaviour>, Box<dyn std::error::
                 request_response::Config::default(),
             );
 
-            Ok(BlockchainBehaviour { gossipsub, mdns, ping, direct_sync })
+            Ok(BlockchainBehaviour { limits, gossipsub, mdns, identify, kad, ping, direct_sync })
         })?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
@@ -369,6 +425,24 @@ pub fn handle_swarm_event(
                 swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
                 peer_tracker.remove_peer(&peer_id);
                 sync_manager.remove_peer(&peer_id);
+            }
+            false
+        }
+
+        // ── Identify: learn a peer's listen addresses, so the DHT can hand them to others ──
+        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+            if info.protocols.contains(&KAD_PROTOCOL) {
+                for addr in info.listen_addrs {
+                    swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+                }
+            }
+            false
+        }
+
+        // ── DHT: a peer we did not know yet; connect so blocks reach us from more than one peer ──
+        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Kad(kad::Event::RoutingUpdated { peer, is_new_peer: true, .. })) => {
+            if !swarm.is_connected(&peer) {
+                let _ = swarm.dial(peer);
             }
             false
         }
